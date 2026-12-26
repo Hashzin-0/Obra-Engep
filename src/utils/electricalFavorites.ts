@@ -251,6 +251,11 @@ const electricalIds = new Set<string>([
   "calc_power_factor_correction"
 ]);
 const hydraulicIds = new Set(['reservatorio', 'vazao_pressao', 'perda_carga', 'diametro_tubo']);
+export function sharedCalculatorSpecialty(id: string): 'eletrica' | 'hidraulica' | null {
+  if (id === 'eletrica' || electricalIds.has(id)) return 'eletrica';
+  if (id === 'hidraulica' || hydraulicIds.has(id)) return 'hidraulica';
+  return null;
+}
 export function isSharedFavorite(item: FavoriteItem): boolean {
   if (item.type === 'produto') return item.moduleId === 'estetica';
   if (item.type === 'projeto') return item.moduleId === 'projetos';

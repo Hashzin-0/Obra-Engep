@@ -69,6 +69,7 @@ import {
   writeStored,
 } from './services/persistence';
 import { ensureUuid } from './utils/uuid';
+import { specialtyHref, specialtySites } from './utils/specialtySites';
 import { isSharedFavorite, localFavoriteCache, replaceSharedFavorites, favoriteKey, legacySnapshot, legacyMissing } from './utils/electricalFavorites';
 import type { CanvasAgentApi } from './views/FloorPlanEditorView';
 
@@ -718,6 +719,8 @@ function AppShell() {
   };
 
   const handleNavigateModule = (moduleId: ModuleId, subItem?: string) => {
+    const destination = specialtyHref(moduleId, subItem);
+    if (destination) { window.location.assign(destination); return; }
     const targetPath = pathForModule(moduleId, subItem);
     if (moduleId === 'projetos') {
       console.info('[Canvas Agent] AppShell navigation requested.', { from: pathname, to: targetPath, editorApiAvailable: Boolean(canvasAgentApiRef.current) });
@@ -756,7 +759,7 @@ function AppShell() {
 
   const handleSelectSearchResult = (category: string, itemId: string) => {
     if (category === 'calculadoras') {
-      handleNavigateModule('calculadoras');
+      handleNavigateModule('calculadoras', itemId);
     } else if (category === 'nrs' || category === 'manuais') {
       router.push(pathForLibrarySection('nrs', itemId));
     } else if (category === 'abnt') {
@@ -764,7 +767,7 @@ function AppShell() {
     } else if (category === 'legislacao') {
       router.push(pathForLibrarySection('legislacao', itemId));
     } else if (category.startsWith('estetica')) {
-      router.push(pathForLibrarySection('estetica', itemId));
+      handleNavigateModule('estetica', itemId);
     }
   };
 
@@ -956,6 +959,15 @@ function AppShell() {
         ) : activeModuleView === 'ia' ? (
           <AIStudiesView key={aiInitialTab} initialTab={aiInitialTab} />
         ) : currentTab === 'inicio' ? (
+          <>
+          <nav aria-label="Sites especializados do Obra Engep" className="mb-4 grid grid-cols-2 gap-2 md:grid-cols-4">
+            {Object.values(specialtySites).map(({ label, detail, href }) => (
+              <a key={href} href={href} className="app-navigation-action rounded-xl border px-3 py-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2">
+                <strong className="block">{label}</strong>
+                <span className="mt-1 block text-xs opacity-90">{detail}</span>
+              </a>
+            ))}
+          </nav>
           <HomeView
             authenticatedName={authenticatedUser?.name}
             onNavigateModule={handleNavigateModule}
@@ -967,13 +979,14 @@ function AppShell() {
             favoritesCount={favorites.length}
             deadlines={deadlines}
           />
+          </>
         ) : currentTab === 'biblioteca' ? (
           <>
           {librarySubTab === 'estetica' && legacyProducts.length > 0 && <button type="button" className="mb-3 rounded-lg border px-3 py-2" onClick={exportLegacyProducts}>Baixar backup de produtos antigos deste navegador</button>}
           <LibraryView
             initialTab={librarySubTab}
             initialItemId={librarySubItemId}
-            onSectionChange={(section) => router.push(pathForLibrarySection(section))}
+            onSectionChange={(section) => section === 'estetica' ? handleNavigateModule('estetica') : router.push(pathForLibrarySection(section))}
             onItemChange={(section, itemId) => router.push(pathForLibrarySection(section, itemId))}
             onAddFavorite={handleAddFavorite}
             isFavorite={isFavorite}
