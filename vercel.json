@@ -1,5 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": { "deploymentEnabled": { "feat/electrical-favorites-sync": false } },
   "headers": [
     {
       "source": "/(.*)",
@@ -38,3 +39,4 @@
   ],
   "installCommand": "npm install --no-audit --no-fund"
 }
+

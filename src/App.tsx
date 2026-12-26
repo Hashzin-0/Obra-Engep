@@ -48,6 +48,9 @@ import {
   deleteProduct as deleteRemoteProduct,
   deleteProject as deleteRemoteProject,
   loadRemoteData,
+  loadSharedFavorites,
+  loadSharedProducts,
+  importSharedFavorites,
   loadRemoteProjects,
   pushLocalData,
   saveChecklist as saveRemoteChecklist,
@@ -66,6 +69,8 @@ import {
   writeStored,
 } from './services/persistence';
 import { ensureUuid } from './utils/uuid';
+import { specialtyHref, specialtySites } from './utils/specialtySites';
+import { isSharedFavorite, localFavoriteCache, replaceSharedFavorites, favoriteKey, legacySnapshot, legacyMissing } from './utils/electricalFavorites';
 import type { CanvasAgentApi } from './views/FloorPlanEditorView';
 
 type VoiceHeaderControls = {
@@ -85,6 +90,9 @@ export default function App() {
     </ThemeProvider>
   );
 }
+
+const legacyProductsKey = 'obra_engep:legacy_shared_products_v1';
+const legacyFavoritesKey = 'obra_engep:legacy_shared_favorites_v1';
 
 function AppShell() {
   const { theme, fontScale, setTheme, setFontScale } = useTheme();
@@ -121,7 +129,7 @@ function AppShell() {
     }))
   );
   const [favorites, setFavorites] = useState<FavoriteItem[]>(() =>
-    readStored(STORAGE_KEYS.favorites, [])
+    localFavoriteCache(readStored<FavoriteItem[]>(STORAGE_KEYS.favorites, []))
   );
   const [notes, setNotes] = useState<NotebookNote[]>(() =>
     readStored<NotebookNote[]>(STORAGE_KEYS.notebook, []).map((note) => ({
@@ -129,12 +137,10 @@ function AppShell() {
       id: ensureUuid(note.id),
     }))
   );
-  const [products, setProducts] = useState<AutomotiveProductItem[]>(() =>
-    readStored<AutomotiveProductItem[]>(STORAGE_KEYS.products, []).map((product) => ({
-      ...product,
-      id: ensureUuid(product.id),
-    }))
-  );
+  const [products, setProducts] = useState<AutomotiveProductItem[]>([]);
+  const [legacyProducts, setLegacyProducts] = useState<AutomotiveProductItem[]>([]);
+  const productVersion = useRef(0);
+  const productPending = useRef<Promise<void> | null>(null);
   const [checklists, setChecklists] = useState<Record<string, Record<string, boolean>>>(() =>
     readStored(STORAGE_KEYS.nrChecks, {})
   );
@@ -151,6 +157,10 @@ function AppShell() {
   });
   const [remoteReady, setRemoteReady] = useState(false);
   const userIdRef = useRef<string | null>(null);
+  const [legacyFavorites, setLegacyFavorites] = useState<FavoriteItem[]>([]);
+  const [importBusy, setImportBusy] = useState(false);
+  const electricalVersion = useRef(0);
+  const electricalPending = useRef<Promise<void> | null>(null);
 
   const [authenticatedUser, setAuthenticatedUser] = useState<{ id: string; email?: string; name?: string; avatarUrl?: string } | null>(null);
   const [authResolved, setAuthResolved] = useState(false);
@@ -186,7 +196,16 @@ function AppShell() {
         avatarUrl: metadata.avatar_url || metadata.picture || undefined,
       } : null);
       const nextUserId = isGoogleUser && user ? user.id : null;
-      if (userIdRef.current !== nextUserId) setProjects([]);
+      if (userIdRef.current !== nextUserId) {
+        setRemoteReady(false);
+        setProjects([]);
+        setProducts([]);
+        productVersion.current++;
+        productPending.current = null;
+        electricalVersion.current++;
+        electricalPending.current = null;
+        setFavorites(localFavoriteCache);
+      }
       userIdRef.current = nextUserId;
       setSessionUserId(nextUserId);
       setAuthResolved(true);
@@ -223,15 +242,39 @@ function AppShell() {
         const userId = session.user.id;
         userIdRef.current = userId;
 
+        const favoriteVersion = electricalVersion.current;
+        const productsVersion = productVersion.current;
         const remote = await loadRemoteData(userId);
         if (cancelled) return;
 
+        const oldFavorites = readStored<FavoriteItem[]>(STORAGE_KEYS.favorites, []);
+        const priorSnapshot = readStored<FavoriteItem[]>(legacyFavoritesKey, []);
+        const snapshot = legacySnapshot(priorSnapshot, oldFavorites);
+        let safeToRewriteLocalFavorites = snapshot.length === 0;
+        if (snapshot.length) {
+          try {
+            localStorage.setItem(legacyFavoritesKey, JSON.stringify(snapshot));
+            safeToRewriteLocalFavorites = true;
+          } catch {
+            // Preserve the original browser cache if backup storage is unavailable.
+          }
+        }
+        setLegacyFavorites(snapshot);
+        const legacy = readStored<AutomotiveProductItem[]>(legacyProductsKey, []);
+        const oldProducts = readStored<AutomotiveProductItem[]>(STORAGE_KEYS.products, []);
+        const productsBackup = [...new Map([...legacy, ...oldProducts].map(item => [item.id, item])).values()];
+        setLegacyProducts(productsBackup);
+        try {
+          if (productsBackup.length) localStorage.setItem(legacyProductsKey, JSON.stringify(productsBackup));
+          localStorage.removeItem(STORAGE_KEYS.products);
+        } catch {
+          // Keep the original locally saved products if backing up fails.
+        }
         const local = {
           deadlines: readStored<ProjectDeadline[]>(STORAGE_KEYS.deadlines, []),
           history: readStored<CalculationHistoryItem[]>(STORAGE_KEYS.history, []),
-          favorites: readStored<FavoriteItem[]>(STORAGE_KEYS.favorites, []),
+          favorites: localFavoriteCache(oldFavorites),
           notes: readStored<NotebookNote[]>(STORAGE_KEYS.notebook, []),
-          products: readStored<AutomotiveProductItem[]>(STORAGE_KEYS.products, []),
           checklists: readStored<Record<string, Record<string, boolean>>>(STORAGE_KEYS.nrChecks, {}),
         };
 
@@ -245,7 +288,7 @@ function AppShell() {
           history: local.history.filter((item) => !remote.history.some((remoteItem) => remoteItem.id === item.id)),
           favorites: local.favorites.filter((item) => !remote.favorites.some((remoteItem) => remoteItem.id === item.id)),
           notes: local.notes.filter((item) => !remote.notes.some((remoteItem) => remoteItem.id === item.id)),
-          products: local.products.filter((item) => !remote.products.some((remoteItem) => remoteItem.id === item.id)),
+          products: [],
           checklists: Object.fromEntries(
             Object.entries(local.checklists).filter(([normId]) => !(normId in remote.checklists))
           ) as Record<string, Record<string, boolean>>,
@@ -259,23 +302,23 @@ function AppShell() {
             .slice(0, 100),
           favorites: mergeById(remote.favorites, local.favorites).sort((a, b) => b.addedAt - a.addedAt),
           notes: mergeById(remote.notes, local.notes).sort((a, b) => b.timestamp - a.timestamp),
-          products: mergeById(remote.products, local.products),
+          products: remote.products,
           checklists: { ...local.checklists, ...remote.checklists },
 
         };
 
         setDeadlines(merged.deadlines);
         setHistoryItems(merged.history);
-        setFavorites(merged.favorites);
+        setFavorites((previous) => electricalVersion.current === favoriteVersion
+          ? merged.favorites : replaceSharedFavorites(merged.favorites, previous));
         setNotes(merged.notes);
-        setProducts(merged.products);
+        if (productVersion.current === productsVersion) setProducts(merged.products);
         setChecklists(merged.checklists);
 
         writeStored(STORAGE_KEYS.deadlines, merged.deadlines);
         writeStored(STORAGE_KEYS.history, merged.history);
-        writeStored(STORAGE_KEYS.favorites, merged.favorites);
+        if (safeToRewriteLocalFavorites) writeStored(STORAGE_KEYS.favorites, localFavoriteCache(merged.favorites));
         writeStored(STORAGE_KEYS.notebook, merged.notes);
-        writeStored(STORAGE_KEYS.products, merged.products);
         writeStored(STORAGE_KEYS.nrChecks, merged.checklists);
 
         if (remote.settings) {
@@ -310,6 +353,69 @@ function AppShell() {
       cancelled = true;
     };
   }, [sessionUserId]);
+
+  useEffect(() => {
+    if (!sessionUserId || !remoteReady) return;
+    const id = sessionUserId;
+    let current: AbortController | null = null;
+    const refresh = async () => {
+      if (document.visibilityState !== 'visible' || current || userIdRef.current !== id || electricalPending.current) return;
+      const request = new AbortController();
+      const observedVersion = electricalVersion.current;
+      current = request;
+      try {
+        const rows = await loadSharedFavorites(id, request.signal);
+        if (request.signal.aborted || userIdRef.current !== id || observedVersion !== electricalVersion.current) return;
+        setFavorites((previous) => replaceSharedFavorites(previous, rows));
+      } catch {
+        // Background refresh must not replace another module's sync status.
+      } finally {
+        if (current === request) current = null;
+      }
+    };
+    const timer = window.setInterval(refresh, 20_000);
+    window.addEventListener('focus', refresh);
+    window.addEventListener('online', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('online', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+      current?.abort();
+    };
+  }, [sessionUserId, remoteReady]);
+
+  useEffect(() => {
+    if (!sessionUserId || !remoteReady) return;
+    const id = sessionUserId;
+    let current: AbortController | null = null;
+    const refresh = async () => {
+      if (document.visibilityState !== 'visible' || current || userIdRef.current !== id || productPending.current) return;
+      const request = new AbortController();
+      const version = productVersion.current;
+      current = request;
+      try {
+        const rows = await loadSharedProducts(id, request.signal);
+        if (!request.signal.aborted && userIdRef.current === id && version === productVersion.current) setProducts(rows);
+      } catch {
+        // A background refresh is retried on focus or reconnect.
+      } finally {
+        if (current === request) current = null;
+      }
+    };
+    const timer = window.setInterval(refresh, 20_000);
+    window.addEventListener('focus', refresh);
+    window.addEventListener('online', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('online', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+      current?.abort();
+    };
+  }, [sessionUserId, remoteReady]);
 
   useEffect(() => {
     if (!sessionUserId) {
@@ -424,18 +530,85 @@ function AppShell() {
     }
   };
 
+  const setSharedFavorite = (item: FavoriteItem, remove: boolean) => {
+    const id = userIdRef.current;
+    if (!id || !remoteReady || electricalPending.current) return;
+    electricalVersion.current++;
+    const operation = (remove ? deleteRemoteFavorite(id, item) : saveRemoteFavorite(id, item))
+      .then(() => {
+        if (userIdRef.current !== id) return;
+        setFavorites((previous) => {
+          const next = previous.filter((favorite) => favoriteKey(favorite) !== favoriteKey(item));
+          return remove ? next : [item, ...next];
+        });
+        markSynced();
+      })
+      .catch((failure) => { if (userIdRef.current === id) reportSyncError(failure); })
+      .finally(() => {
+        if (electricalPending.current === operation) {
+          electricalPending.current = null;
+          electricalVersion.current++;
+        }
+      });
+    electricalPending.current = operation;
+  };
+
+  const persistNonSharedFavorites = (items: FavoriteItem[]) => {
+    const old = readStored<FavoriteItem[]>(STORAGE_KEYS.favorites, []);
+    const snapshot = legacySnapshot(readStored<FavoriteItem[]>(legacyFavoritesKey, []), old);
+    try {
+      if (snapshot.length) localStorage.setItem(legacyFavoritesKey, JSON.stringify(snapshot));
+      writeStored(STORAGE_KEYS.favorites, localFavoriteCache(items));
+    } catch {
+      // Never clear local-only favorites if the backup could not be saved.
+    }
+  };
+
+  const restoreLegacyFavorites = async () => {
+    const id = userIdRef.current;
+    if (!id || !remoteReady || electricalPending.current || importBusy) return;
+    const pending = legacyMissing(legacyFavorites, favorites);
+    if (!pending.length || !window.confirm(`Importar ${pending.length} favorito(s) antigos deste navegador para a conta atual? A lista local pode incluir favoritos removidos anteriormente.`)) return;
+    electricalVersion.current++;
+    setImportBusy(true);
+    const work = (async () => {
+      try {
+        await importSharedFavorites(id, pending);
+        if (userIdRef.current !== id) return;
+        const rows = await loadSharedFavorites(id, new AbortController().signal);
+        if (userIdRef.current !== id) return;
+        setFavorites((previous) => replaceSharedFavorites(previous, rows));
+        const confirmed = new Set(rows.map(favoriteKey));
+        const keep = legacyFavorites.filter((item) => !confirmed.has(favoriteKey(item)));
+        localStorage.setItem(legacyFavoritesKey, JSON.stringify(keep));
+        setLegacyFavorites(keep);
+        markSynced();
+      } catch (error) {
+        if (userIdRef.current === id) reportSyncError(error);
+      }
+    })().finally(() => {
+      if (electricalPending.current === work) {
+        electricalPending.current = null;
+        electricalVersion.current++;
+      }
+      setImportBusy(false);
+    });
+    electricalPending.current = work;
+  };
+
   const handleAddFavorite = (item: FavoriteItem) => {
-    const exists = favorites.find((favorite) => favorite.id === item.id);
+    const exists = favorites.find((favorite) => favoriteKey(favorite) === favoriteKey(item));
+    if (isSharedFavorite(item)) {
+      setSharedFavorite(item, Boolean(exists));
+      return;
+    }
     const updated = exists
       ? favorites.filter((favorite) => favorite.id !== item.id)
       : [item, ...favorites];
     setFavorites(updated);
-    writeStored(STORAGE_KEYS.favorites, updated);
+    persistNonSharedFavorites(updated);
     if (userIdRef.current) {
-      void (exists
-        ? deleteRemoteFavorite(userIdRef.current, item)
-        : saveRemoteFavorite(userIdRef.current, item)
-      )
+      void (exists ? deleteRemoteFavorite(userIdRef.current, item) : saveRemoteFavorite(userIdRef.current, item))
         .then(markSynced)
         .catch(reportSyncError);
     }
@@ -445,9 +618,13 @@ function AppShell() {
 
   const handleRemoveFavorite = (id: string) => {
     const item = favorites.find((favorite) => favorite.id === id);
+    if (item && isSharedFavorite(item)) {
+      setSharedFavorite(item, true);
+      return;
+    }
     const updated = favorites.filter((favorite) => favorite.id !== id);
     setFavorites(updated);
-    writeStored(STORAGE_KEYS.favorites, updated);
+    persistNonSharedFavorites(updated);
     if (userIdRef.current && item) {
       void deleteRemoteFavorite(userIdRef.current, item).then(markSynced).catch(reportSyncError);
     }
@@ -471,22 +648,38 @@ function AppShell() {
     }
   };
 
-  const handleSaveProduct = (product: AutomotiveProductItem) => {
-    const updated = [product, ...products.filter((entry) => entry.id !== product.id)];
-    setProducts(updated);
-    writeStored(STORAGE_KEYS.products, updated);
-    if (userIdRef.current) {
-      void saveRemoteProduct(userIdRef.current, product).then(markSynced).catch(reportSyncError);
-    }
+  const updateSharedProducts = (change: (id: string) => Promise<void>, commit: (current: AutomotiveProductItem[]) => AutomotiveProductItem[]) => {
+    const id = userIdRef.current;
+    if (!id || !remoteReady || productPending.current) return;
+    productVersion.current++;
+    const work = change(id).then(() => {
+      if (userIdRef.current !== id) return;
+      setProducts(commit);
+      markSynced();
+    }).catch((error) => { if (userIdRef.current === id) reportSyncError(error); }).finally(() => {
+      if (productPending.current === work) {
+        productPending.current = null;
+        productVersion.current++;
+      }
+    });
+    productPending.current = work;
   };
 
-  const handleDeleteProduct = (id: string) => {
-    const updated = products.filter((product) => product.id !== id);
-    setProducts(updated);
-    writeStored(STORAGE_KEYS.products, updated);
-    if (userIdRef.current) {
-      void deleteRemoteProduct(userIdRef.current, id).then(markSynced).catch(reportSyncError);
-    }
+  const handleSaveProduct = (product: AutomotiveProductItem) => updateSharedProducts(
+    (id) => saveRemoteProduct(id, product),
+    (entries) => [product, ...entries.filter((entry) => entry.id !== product.id)],
+  );
+  const handleDeleteProduct = (productId: string) => updateSharedProducts(
+    (id) => deleteRemoteProduct(id, productId),
+    (entries) => entries.filter((product) => product.id !== productId),
+  );
+  const exportLegacyProducts = () => {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(legacyProducts, null, 2)], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'produtos-automotivos-backup.json';
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleToggleCheck = (normId: string, checkId: string) => {
@@ -526,6 +719,8 @@ function AppShell() {
   };
 
   const handleNavigateModule = (moduleId: ModuleId, subItem?: string) => {
+    const destination = specialtyHref(moduleId, subItem);
+    if (destination) { window.location.assign(destination); return; }
     const targetPath = pathForModule(moduleId, subItem);
     if (moduleId === 'projetos') {
       console.info('[Canvas Agent] AppShell navigation requested.', { from: pathname, to: targetPath, editorApiAvailable: Boolean(canvasAgentApiRef.current) });
@@ -564,7 +759,7 @@ function AppShell() {
 
   const handleSelectSearchResult = (category: string, itemId: string) => {
     if (category === 'calculadoras') {
-      handleNavigateModule('calculadoras');
+      handleNavigateModule('calculadoras', itemId);
     } else if (category === 'nrs' || category === 'manuais') {
       router.push(pathForLibrarySection('nrs', itemId));
     } else if (category === 'abnt') {
@@ -572,7 +767,7 @@ function AppShell() {
     } else if (category === 'legislacao') {
       router.push(pathForLibrarySection('legislacao', itemId));
     } else if (category.startsWith('estetica')) {
-      router.push(pathForLibrarySection('estetica', itemId));
+      handleNavigateModule('estetica', itemId);
     }
   };
 
@@ -764,6 +959,15 @@ function AppShell() {
         ) : activeModuleView === 'ia' ? (
           <AIStudiesView key={aiInitialTab} initialTab={aiInitialTab} />
         ) : currentTab === 'inicio' ? (
+          <>
+          <nav aria-label="Sites especializados do Obra Engep" className="mb-4 grid grid-cols-2 gap-2 md:grid-cols-4">
+            {Object.values(specialtySites).map(({ label, detail, href }) => (
+              <a key={href} href={href} className="app-navigation-action rounded-xl border px-3 py-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2">
+                <strong className="block">{label}</strong>
+                <span className="mt-1 block text-xs opacity-90">{detail}</span>
+              </a>
+            ))}
+          </nav>
           <HomeView
             authenticatedName={authenticatedUser?.name}
             onNavigateModule={handleNavigateModule}
@@ -775,11 +979,14 @@ function AppShell() {
             favoritesCount={favorites.length}
             deadlines={deadlines}
           />
+          </>
         ) : currentTab === 'biblioteca' ? (
+          <>
+          {librarySubTab === 'estetica' && legacyProducts.length > 0 && <button type="button" className="mb-3 rounded-lg border px-3 py-2" onClick={exportLegacyProducts}>Baixar backup de produtos antigos deste navegador</button>}
           <LibraryView
             initialTab={librarySubTab}
             initialItemId={librarySubItemId}
-            onSectionChange={(section) => router.push(pathForLibrarySection(section))}
+            onSectionChange={(section) => section === 'estetica' ? handleNavigateModule('estetica') : router.push(pathForLibrarySection(section))}
             onItemChange={(section, itemId) => router.push(pathForLibrarySection(section, itemId))}
             onAddFavorite={handleAddFavorite}
             isFavorite={isFavorite}
@@ -790,12 +997,16 @@ function AppShell() {
             onDeleteProduct={handleDeleteProduct}
             onSaveNote={handleSaveNote}
           />
+          </>
         ) : currentTab === 'favoritos' ? (
-          <FavoritesView
-            favorites={favorites}
-            onRemoveFavorite={handleRemoveFavorite}
-            onNavigateToItem={(module, id) => handleNavigateModule(module, id)}
-          />
+          <>
+            {legacyMissing(legacyFavorites, favorites).length > 0 && <button type="button" className="mb-3 rounded-lg border px-3 py-2" disabled={!remoteReady || importBusy} onClick={() => void restoreLegacyFavorites()}>Importar favoritos antigos deste navegador</button>}
+            <FavoritesView
+              favorites={favorites}
+              onRemoveFavorite={handleRemoveFavorite}
+              onNavigateToItem={(module, id) => handleNavigateModule(module, id)}
+            />
+          </>
         ) : (
           <MoreView
             userId={sessionUserId}
@@ -874,3 +1085,4 @@ const BackButton: React.FC<{ onClick: () => void }> = ({ onClick }) => (
     ← Voltar para Início
   </button>
 );
+

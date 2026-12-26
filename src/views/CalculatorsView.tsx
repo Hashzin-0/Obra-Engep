@@ -1,3 +1,4 @@
+import { specialtyHref } from '../utils/specialtySites';
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
@@ -418,6 +419,8 @@ export const CalculatorsView: React.FC<CalculatorsViewProps> = ({
             <button
               key={id}
               onClick={() => {
+                const destination = specialtyHref('calculadoras', id);
+                if (destination) { window.location.assign(destination); return; }
                 setActiveCategory(id);
                 // When clicking a category, automatically pick its first prominent tool
                 const first = TOOLS_DIRECTORY.find((t) => t.category === id);
@@ -1723,3 +1726,4 @@ export const CalculatorsView: React.FC<CalculatorsViewProps> = ({
     </div>
   );
 };
+
