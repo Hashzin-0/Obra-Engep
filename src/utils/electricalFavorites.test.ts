@@ -1,19 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { FavoriteItem } from '../types';
-import { localFavoriteCache, replaceSharedElectricalFavorites } from './electricalFavorites';
+import { isSharedFavorite, favoriteKey, legacyMissing, legacySnapshot, localFavoriteCache, replaceSharedFavorites } from './electricalFavorites';
 
-const shared: FavoriteItem = {
-  id: 'potencia_corrente', type: 'calculadora', moduleId: 'calculadoras',
-  title: 'Potência', subtitle: '', metadata: { category: 'eletrica' }, addedAt: 1,
-};
-const other: FavoriteItem = { ...shared, id: 'fora', metadata: { category: 'hidraulica' } };
-
-test('remote removal does not resurrect an electrically scoped cache entry', () => {
-  assert.deepEqual(localFavoriteCache([other, shared]), [other]);
-  assert.deepEqual(replaceSharedElectricalFavorites([other, shared], []), [other]);
+const item = (id: string, type: FavoriteItem['type']='calculadora', moduleId: FavoriteItem['moduleId']='calculadoras'): FavoriteItem =>
+  ({ id, type, moduleId, title: id, subtitle: '', addedAt: 1 });
+const electric = item('potencia_corrente');
+const hydraulic = item('reservatorio');
+const unrelated = item('material');
+const automotive = item('abc','produto','estetica');
+const project = item('abc','projeto','projetos');
+test('shared identities include exact catalog IDs even without metadata', () => {
+  for (const row of [electric, hydraulic, automotive, project,item('ref_awg_mm2'),item('calc_voltage')]) assert.ok(isSharedFavorite(row), row.id);
+  for (const row of [unrelated,item('ref_fake'),item('potencia_corrente','nota','calculadoras')]) assert.ok(!isSharedFavorite(row), row.id);
+  assert.notEqual(favoriteKey(automotive), favoriteKey(project));
 });
-test('remote additions update only the shared electrical subset', () => {
-  const incoming = { ...shared, addedAt: 2 };
-  assert.deepEqual(replaceSharedElectricalFavorites([other], [incoming, { ...other, title: 'Do not import' }]), [incoming, other]);
+test('remote removal replaces all shared records but preserves other modules', () => {
+  const full = [electric,hydraulic,unrelated,automotive,project];
+  assert.deepEqual(localFavoriteCache(full),[unrelated]);
+  assert.deepEqual(replaceSharedFavorites(full,[]),[unrelated]);
+  assert.deepEqual(replaceSharedFavorites(full,[hydraulic]),[unrelated,hydraulic]);
+});
+test('legacy data is retained, and opt-in import does not offer existing rows', () => {
+  const old = legacySnapshot([electric,automotive],[electric,hydraulic,project,unrelated]);
+  assert.deepEqual(old,[electric,automotive,hydraulic,project]);
+  assert.deepEqual(legacyMissing(old,[hydraulic,project]),[electric,automotive]);
 });

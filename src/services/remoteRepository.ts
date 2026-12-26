@@ -335,13 +335,29 @@ export async function clearHistory(userId: string) {
   if (error) throw new Error(error.message);
 }
 
-export async function loadElectricalFavorites(userId: string, signal: AbortSignal) {
+export async function loadSharedProducts(userId: string, signal: AbortSignal) {
+  const { data, error } = await client().from('products')
+    .select('*').eq('user_id', userId).order('created_at', { ascending: false }).abortSignal(signal);
+  if (error) throw new Error(error.message);
+  return (data ?? []).map(mapProduct);
+}
+
+export async function loadSharedFavorites(userId: string, signal: AbortSignal) {
   const { data, error } = await client().from('favorites')
     .select('item_id,item_type,title,subtitle,module_id,metadata,created_at')
-    .eq('user_id', userId).eq('item_type', 'calculadora').eq('module_id', 'calculadoras')
-    .eq('metadata->>category', 'eletrica').order('created_at', { ascending: false }).abortSignal(signal);
+    .eq('user_id', userId).in('item_type', ['calculadora', 'produto', 'projeto'])
+    .order('created_at', { ascending: false }).abortSignal(signal);
   if (error) throw new Error(error.message);
   return (data ?? []).map(mapFavorite);
+}
+
+export async function importSharedFavorites(userId: string, items: FavoriteItem[]) {
+  if (!items.length) return;
+  const { error } = await client().from('favorites').upsert(items.map(item => ({
+    user_id: userId, item_type: item.type, item_id: item.id, title: item.title, subtitle: item.subtitle,
+    module_id: item.moduleId, metadata: item.metadata ?? {},
+  })), { onConflict: 'user_id,item_type,item_id', ignoreDuplicates: true });
+  if (error) throw new Error(error.message);
 }
 
 export async function saveFavorite(userId: string, item: FavoriteItem) {
