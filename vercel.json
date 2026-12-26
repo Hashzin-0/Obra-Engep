@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "git": { "deploymentEnabled": { "feat/electrical-favorites-sync": false } },
+  "git": { "deploymentEnabled": { "feat/electrical-favorites-sync": false, "feat/obra-short-brand": false } },
   "headers": [
     {
       "source": "/(.*)",

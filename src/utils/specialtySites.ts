@@ -1,10 +1,10 @@
 import { sharedCalculatorSpecialty } from './electricalFavorites';
 
 export const specialtySites = {
-  eletrica: { label: 'Elétrica', detail: 'Calculadoras, fórmulas e painel', href: 'https://obraengepeletrica.vercel.app/' },
-  hidraulica: { label: 'Hidráulica', detail: 'Reservatórios, vazão e tubulação', href: 'https://obraengephidraulica.vercel.app/' },
-  automotivo: { label: 'Produtos automotivos', detail: 'Fichas, produtos e diluição', href: 'https://obraengepautomotivo.vercel.app/' },
-  engenharia: { label: 'Engenharia e arquitetura', detail: 'Projetos e plantas em 2D e 3D', href: 'https://obraengepengenharia.vercel.app/' },
+  eletrica: { label: 'Obra Elétrica', detail: 'Calculadoras, fórmulas e painel', href: 'https://obraeletrica.vercel.app/' },
+  hidraulica: { label: 'Obra Hidráulica', detail: 'Reservatórios, vazão e tubulação', href: 'https://obrahidraulica.vercel.app/' },
+  automotivo: { label: 'Obra Automotivo', detail: 'Fichas, produtos e diluição', href: 'https://obraautomotivo.vercel.app/' },
+  engenharia: { label: 'Obra Engenharia', detail: 'Projetos e plantas em 2D e 3D', href: 'https://obraengenharia.vercel.app/' },
 } as const;
 
 export function specialtyHref(module: string, item?: string): string | null {
