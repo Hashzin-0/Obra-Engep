@@ -335,6 +335,15 @@ export async function clearHistory(userId: string) {
   if (error) throw new Error(error.message);
 }
 
+export async function loadElectricalFavorites(userId: string, signal: AbortSignal) {
+  const { data, error } = await client().from('favorites')
+    .select('item_id,item_type,title,subtitle,module_id,metadata,created_at')
+    .eq('user_id', userId).eq('item_type', 'calculadora').eq('module_id', 'calculadoras')
+    .eq('metadata->>category', 'eletrica').order('created_at', { ascending: false }).abortSignal(signal);
+  if (error) throw new Error(error.message);
+  return (data ?? []).map(mapFavorite);
+}
+
 export async function saveFavorite(userId: string, item: FavoriteItem) {
   const { error } = await client().from('favorites').upsert(
     {
@@ -580,3 +589,4 @@ export async function pushLocalData(
     ...data.projects.map((item) => saveProject(userId, item)),
   ]);
 }
+

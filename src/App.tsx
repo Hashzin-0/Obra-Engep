@@ -48,6 +48,7 @@ import {
   deleteProduct as deleteRemoteProduct,
   deleteProject as deleteRemoteProject,
   loadRemoteData,
+  loadElectricalFavorites,
   loadRemoteProjects,
   pushLocalData,
   saveChecklist as saveRemoteChecklist,
@@ -66,6 +67,7 @@ import {
   writeStored,
 } from './services/persistence';
 import { ensureUuid } from './utils/uuid';
+import { isSharedElectricalFavorite, localFavoriteCache, replaceSharedElectricalFavorites } from './utils/electricalFavorites';
 import type { CanvasAgentApi } from './views/FloorPlanEditorView';
 
 type VoiceHeaderControls = {
@@ -121,7 +123,7 @@ function AppShell() {
     }))
   );
   const [favorites, setFavorites] = useState<FavoriteItem[]>(() =>
-    readStored(STORAGE_KEYS.favorites, [])
+    localFavoriteCache(readStored<FavoriteItem[]>(STORAGE_KEYS.favorites, []))
   );
   const [notes, setNotes] = useState<NotebookNote[]>(() =>
     readStored<NotebookNote[]>(STORAGE_KEYS.notebook, []).map((note) => ({
@@ -151,6 +153,8 @@ function AppShell() {
   });
   const [remoteReady, setRemoteReady] = useState(false);
   const userIdRef = useRef<string | null>(null);
+  const electricalVersion = useRef(0);
+  const electricalPending = useRef<Promise<void> | null>(null);
 
   const [authenticatedUser, setAuthenticatedUser] = useState<{ id: string; email?: string; name?: string; avatarUrl?: string } | null>(null);
   const [authResolved, setAuthResolved] = useState(false);
@@ -186,7 +190,12 @@ function AppShell() {
         avatarUrl: metadata.avatar_url || metadata.picture || undefined,
       } : null);
       const nextUserId = isGoogleUser && user ? user.id : null;
-      if (userIdRef.current !== nextUserId) setProjects([]);
+      if (userIdRef.current !== nextUserId) {
+        setProjects([]);
+        electricalVersion.current++;
+        electricalPending.current = null;
+        setFavorites(localFavoriteCache);
+      }
       userIdRef.current = nextUserId;
       setSessionUserId(nextUserId);
       setAuthResolved(true);
@@ -223,13 +232,14 @@ function AppShell() {
         const userId = session.user.id;
         userIdRef.current = userId;
 
+        const favoriteVersion = electricalVersion.current;
         const remote = await loadRemoteData(userId);
         if (cancelled) return;
 
         const local = {
           deadlines: readStored<ProjectDeadline[]>(STORAGE_KEYS.deadlines, []),
           history: readStored<CalculationHistoryItem[]>(STORAGE_KEYS.history, []),
-          favorites: readStored<FavoriteItem[]>(STORAGE_KEYS.favorites, []),
+          favorites: localFavoriteCache(readStored<FavoriteItem[]>(STORAGE_KEYS.favorites, [])),
           notes: readStored<NotebookNote[]>(STORAGE_KEYS.notebook, []),
           products: readStored<AutomotiveProductItem[]>(STORAGE_KEYS.products, []),
           checklists: readStored<Record<string, Record<string, boolean>>>(STORAGE_KEYS.nrChecks, {}),
@@ -266,14 +276,15 @@ function AppShell() {
 
         setDeadlines(merged.deadlines);
         setHistoryItems(merged.history);
-        setFavorites(merged.favorites);
+        setFavorites((previous) => electricalVersion.current === favoriteVersion
+          ? merged.favorites : replaceSharedElectricalFavorites(merged.favorites, previous));
         setNotes(merged.notes);
         setProducts(merged.products);
         setChecklists(merged.checklists);
 
         writeStored(STORAGE_KEYS.deadlines, merged.deadlines);
         writeStored(STORAGE_KEYS.history, merged.history);
-        writeStored(STORAGE_KEYS.favorites, merged.favorites);
+        writeStored(STORAGE_KEYS.favorites, localFavoriteCache(merged.favorites));
         writeStored(STORAGE_KEYS.notebook, merged.notes);
         writeStored(STORAGE_KEYS.products, merged.products);
         writeStored(STORAGE_KEYS.nrChecks, merged.checklists);
@@ -310,6 +321,38 @@ function AppShell() {
       cancelled = true;
     };
   }, [sessionUserId]);
+
+  useEffect(() => {
+    if (!sessionUserId || !remoteReady) return;
+    const id = sessionUserId;
+    let current: AbortController | null = null;
+    const refresh = async () => {
+      if (document.visibilityState !== 'visible' || current || userIdRef.current !== id || electricalPending.current) return;
+      const request = new AbortController();
+      const observedVersion = electricalVersion.current;
+      current = request;
+      try {
+        const rows = await loadElectricalFavorites(id, request.signal);
+        if (request.signal.aborted || userIdRef.current !== id || observedVersion !== electricalVersion.current) return;
+        setFavorites((previous) => replaceSharedElectricalFavorites(previous, rows));
+      } catch {
+        // Background refresh must not replace another module's sync status.
+      } finally {
+        if (current === request) current = null;
+      }
+    };
+    const timer = window.setInterval(refresh, 20_000);
+    window.addEventListener('focus', refresh);
+    window.addEventListener('online', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('online', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+      current?.abort();
+    };
+  }, [sessionUserId, remoteReady]);
 
   useEffect(() => {
     if (!sessionUserId) {
@@ -424,18 +467,42 @@ function AppShell() {
     }
   };
 
+  const setElectricalFavorite = (item: FavoriteItem, remove: boolean) => {
+    const id = userIdRef.current;
+    if (!id || !remoteReady || electricalPending.current) return;
+    electricalVersion.current++;
+    const operation = (remove ? deleteRemoteFavorite(id, item) : saveRemoteFavorite(id, item))
+      .then(() => {
+        if (userIdRef.current !== id) return;
+        setFavorites((previous) => {
+          const next = previous.filter((favorite) => favorite.id !== item.id || !isSharedElectricalFavorite(favorite));
+          return remove ? next : [item, ...next];
+        });
+        markSynced();
+      })
+      .catch((failure) => { if (userIdRef.current === id) reportSyncError(failure); })
+      .finally(() => {
+        if (electricalPending.current === operation) {
+          electricalPending.current = null;
+          electricalVersion.current++;
+        }
+      });
+    electricalPending.current = operation;
+  };
+
   const handleAddFavorite = (item: FavoriteItem) => {
     const exists = favorites.find((favorite) => favorite.id === item.id);
+    if (isSharedElectricalFavorite(item)) {
+      setElectricalFavorite(item, Boolean(exists));
+      return;
+    }
     const updated = exists
       ? favorites.filter((favorite) => favorite.id !== item.id)
       : [item, ...favorites];
     setFavorites(updated);
-    writeStored(STORAGE_KEYS.favorites, updated);
+    writeStored(STORAGE_KEYS.favorites, localFavoriteCache(updated));
     if (userIdRef.current) {
-      void (exists
-        ? deleteRemoteFavorite(userIdRef.current, item)
-        : saveRemoteFavorite(userIdRef.current, item)
-      )
+      void (exists ? deleteRemoteFavorite(userIdRef.current, item) : saveRemoteFavorite(userIdRef.current, item))
         .then(markSynced)
         .catch(reportSyncError);
     }
@@ -445,9 +512,13 @@ function AppShell() {
 
   const handleRemoveFavorite = (id: string) => {
     const item = favorites.find((favorite) => favorite.id === id);
+    if (item && isSharedElectricalFavorite(item)) {
+      setElectricalFavorite(item, true);
+      return;
+    }
     const updated = favorites.filter((favorite) => favorite.id !== id);
     setFavorites(updated);
-    writeStored(STORAGE_KEYS.favorites, updated);
+    writeStored(STORAGE_KEYS.favorites, localFavoriteCache(updated));
     if (userIdRef.current && item) {
       void deleteRemoteFavorite(userIdRef.current, item).then(markSynced).catch(reportSyncError);
     }
@@ -874,3 +945,4 @@ const BackButton: React.FC<{ onClick: () => void }> = ({ onClick }) => (
     ← Voltar para Início
   </button>
 );
+
