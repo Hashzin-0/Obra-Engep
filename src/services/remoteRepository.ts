@@ -1,4 +1,6 @@
 import { supabase } from '../lib/supabase';
+import type { ProjectSummary } from '../utils/projectSync';
+import { favoriteProjection, productProjection } from './sharedCollectionTransport';
 import {
   AppSettings,
   AutomotiveProductItem,
@@ -130,6 +132,7 @@ export function mapProject(row: Row): FloorPlanProject {
     stage: row.stage,
     scale: row.scale,
     updatedAt: row.updated_at ? new Date(row.updated_at).toLocaleDateString('pt-BR') : '',
+    remoteRevision: row.updated_at ?? undefined,
     walls: data.walls ?? [],
     rooms: data.rooms ?? [],
     openings: data.openings ?? [],
@@ -240,19 +243,16 @@ export async function loadLibraryItems(): Promise<RemoteLibrary> {
 
 export async function loadRemoteData(userId: string) {
   const db = client();
-  const [deadlines, history, favorites, notes, products, checklists, settings, projects] =
+  const [deadlines, history, notes, checklists, settings] =
     await Promise.all([
       db.from('deadlines').select('*').eq('user_id', userId).order('due_date', { ascending: true }),
       db.from('calculation_history').select('*').eq('user_id', userId).order('created_at', { ascending: false }).limit(100),
-      db.from('favorites').select('*').eq('user_id', userId).order('created_at', { ascending: false }),
       db.from('notes').select('*').eq('user_id', userId).order('updated_at', { ascending: false }),
-      db.from('products').select('*').eq('user_id', userId).order('created_at', { ascending: false }),
       db.from('checklists').select('*').eq('user_id', userId),
       db.from('app_settings').select('*').eq('user_id', userId).maybeSingle(),
-      db.from('projects').select('*').eq('user_id', userId).order('updated_at', { ascending: false }),
     ]);
 
-  const firstError = [deadlines, history, favorites, notes, products, checklists, settings, projects].find(
+  const firstError = [deadlines, history, notes, checklists, settings].find(
     (result) => result.error
   )?.error;
   if (firstError) throw new Error(firstError.message);
@@ -260,9 +260,7 @@ export async function loadRemoteData(userId: string) {
   return {
     deadlines: (deadlines.data ?? []).map(mapDeadline),
     history: (history.data ?? []).map(mapHistory),
-    favorites: (favorites.data ?? []).map(mapFavorite),
     notes: (notes.data ?? []).map(mapNote),
-    products: (products.data ?? []).map(mapProduct),
     checklists: Object.fromEntries(
       (checklists.data ?? []).map((row: Row) => [row.norm_id, mapChecklist(row)])
     ) as Record<string, Record<string, boolean>>,
@@ -274,7 +272,6 @@ export async function loadRemoteData(userId: string) {
           defaultProjectId: settings.data.default_project_id ?? undefined,
         } satisfies AppSettings)
       : null,
-    projects: (projects.data ?? []).map(mapProject),
   };
 }
 
@@ -335,33 +332,33 @@ export async function clearHistory(userId: string) {
   if (error) throw new Error(error.message);
 }
 
-export async function loadSharedProducts(userId: string, signal: AbortSignal) {
-  const { data, error } = await client().from('products')
-    .select('*').eq('user_id', userId).order('created_at', { ascending: false }).abortSignal(signal);
+/** Full account export is explicitly requested; never part of navigation. */
+export async function loadBackupCollections(userId: string) {
+  const db = client();
+  const [favorites, products] = await Promise.all([
+    db.from('favorites').select(favoriteProjection).eq('user_id', userId).order('created_at', { ascending: false }),
+    db.from('products').select(productProjection).eq('user_id', userId).order('created_at', { ascending: false }),
+  ]);
+  const error = favorites.error ?? products.error;
   if (error) throw new Error(error.message);
-  return (data ?? []).map(mapProduct);
-}
-
-export async function loadSharedFavorites(userId: string, signal: AbortSignal) {
-  const { data, error } = await client().from('favorites')
-    .select('item_id,item_type,title,subtitle,module_id,metadata,created_at')
-    .eq('user_id', userId).in('item_type', ['calculadora', 'produto', 'projeto'])
-    .order('created_at', { ascending: false }).abortSignal(signal);
-  if (error) throw new Error(error.message);
-  return (data ?? []).map(mapFavorite);
+  return {
+    favorites: (favorites.data ?? []).map(mapFavorite),
+    products: (products.data ?? []).map(mapProduct),
+  };
 }
 
 export async function importSharedFavorites(userId: string, items: FavoriteItem[]) {
-  if (!items.length) return;
-  const { error } = await client().from('favorites').upsert(items.map(item => ({
+  if (!items.length) return [];
+  const { data, error } = await client().from('favorites').upsert(items.map(item => ({
     user_id: userId, item_type: item.type, item_id: item.id, title: item.title, subtitle: item.subtitle,
     module_id: item.moduleId, metadata: item.metadata ?? {},
-  })), { onConflict: 'user_id,item_type,item_id', ignoreDuplicates: true });
+  })), { onConflict: 'user_id,item_type,item_id', ignoreDuplicates: true }).select(favoriteProjection);
   if (error) throw new Error(error.message);
+  return data ?? [];
 }
 
 export async function saveFavorite(userId: string, item: FavoriteItem) {
-  const { error } = await client().from('favorites').upsert(
+  const { data, error } = await client().from('favorites').upsert(
     {
       user_id: userId,
       item_type: item.type,
@@ -372,8 +369,9 @@ export async function saveFavorite(userId: string, item: FavoriteItem) {
       metadata: item.metadata ?? {},
     },
     { onConflict: 'user_id,item_type,item_id' }
-  );
+  ).select(favoriteProjection).single();
   if (error) throw new Error(error.message);
+  return data;
 }
 
 export async function deleteFavorite(userId: string, item: FavoriteItem) {
@@ -446,7 +444,7 @@ export async function sanitizeProductLabel(file: File): Promise<File> {
 }
 
 export async function saveProduct(userId: string, product: AutomotiveProductItem) {
-  const { error } = await client().from('products').upsert(
+  const { data, error } = await client().from('products').upsert(
     {
       id: product.id,
       user_id: userId,
@@ -465,8 +463,9 @@ export async function saveProduct(userId: string, product: AutomotiveProductItem
       label_photo_path: product.labelPhotoStoragePath ?? null,
     },
     { onConflict: 'id' }
-  );
+  ).select(productProjection).single();
   if (error) throw new Error(error.message);
+  return data;
 }
 
 export async function deleteProduct(userId: string, id: string) {
@@ -496,6 +495,28 @@ export async function saveSettings(userId: string, settings: AppSettings) {
   if (error) throw new Error(error.message);
 }
 
+export async function loadRemoteProjectSummaries(userId: string): Promise<ProjectSummary[]> {
+  const { data, error } = await client()
+    .from('projects')
+    .select('id,name,type,stage,scale,updated_at')
+    .eq('user_id', userId)
+    .order('updated_at', { ascending: false })
+    .order('id', { ascending: true });
+  if (error) throw new Error(error.message);
+  return (data ?? []).map(row => ({
+    id: row.id, name: row.name, type: row.type, stage: row.stage, scale: row.scale,
+    updatedAt: row.updated_at ? new Date(row.updated_at).toLocaleDateString('pt-BR') : '',
+    remoteRevision: row.updated_at ?? undefined,
+  }));
+}
+
+export async function loadRemoteProject(userId: string, id: string): Promise<FloorPlanProject | null> {
+  const { data, error } = await client().from('projects').select('*')
+    .eq('user_id', userId).eq('id', id).maybeSingle();
+  if (error) throw new Error(error.message);
+  return data ? mapProject(data) : null;
+}
+
 export async function loadRemoteProjects(userId: string): Promise<FloorPlanProject[]> {
   const { data, error } = await client()
     .from('projects')
@@ -506,9 +527,8 @@ export async function loadRemoteProjects(userId: string): Promise<FloorPlanProje
   return (data ?? []).map(mapProject);
 }
 
-export async function saveProject(userId: string, project: FloorPlanProject) {
-  const { error } = await client().from('projects').upsert(
-    {
+export async function saveProject(userId: string, project: FloorPlanProject, mode: 'create' | 'update') {
+  const row = {
       id: project.id,
       user_id: userId,
       name: project.name,
@@ -527,10 +547,14 @@ export async function saveProject(userId: string, project: FloorPlanProject) {
         isNightMode: project.isNightMode ?? false,
         deadlines: project.deadlines ?? [],
       },
-    },
-    { onConflict: 'id' }
-  );
+  };
+  const table = client().from('projects');
+  const { data, error } = await (mode === 'create'
+    ? table.insert(row).select('updated_at').single()
+    : table.update(row).eq('id', project.id).eq('user_id', userId).select('updated_at').maybeSingle());
   if (error) throw new Error(error.message);
+  if (!data) throw new Error('A planta não está mais na nuvem. A edição ficou guardada em Rascunhos deste aparelho.');
+  return data.updated_at as string;
 }
 
 export async function deleteProject(userId: string, id: string) {
@@ -590,7 +614,6 @@ export async function pushLocalData(
     notes: NotebookNote[];
     products: AutomotiveProductItem[];
     checklists: Record<string, Record<string, boolean>>;
-    projects: FloorPlanProject[];
   }
 ) {
   await Promise.allSettled([
@@ -602,7 +625,6 @@ export async function pushLocalData(
     ...Object.entries(data.checklists).map(([normId, items]) =>
       saveChecklist(userId, normId, items)
     ),
-    ...data.projects.map((item) => saveProject(userId, item)),
   ]);
 }
 

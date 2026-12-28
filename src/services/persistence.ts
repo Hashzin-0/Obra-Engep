@@ -23,6 +23,52 @@ export const STORAGE_KEYS = {
   projects: 'obra_engep_projects',
 } as const;
 
+export const projectStorageKeys = (userId: string) => ({
+  legacy: `${STORAGE_KEYS.projects}:${userId}`,
+  snapshot: `${STORAGE_KEYS.projects}:synced:${userId}`,
+  drafts: `${STORAGE_KEYS.projects}:drafts:${userId}`,
+});
+
+export function projectSnapshotKeys(prefix: string): string[] {
+  const scope = `${prefix}:`;
+  return Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i))
+    .filter((key): key is string => key !== null && key.startsWith(scope));
+}
+
+export function patchProjectSnapshot(prefix: string, id: string, row: FloorPlanProject | null) {
+  const key = `${prefix}:${id}`;
+  if (row) writeStored(key, row);
+  else removeStored(key);
+}
+
+export function pruneProjectSnapshots(prefix: string, ids: Set<string>) {
+  for (const key of projectSnapshotKeys(prefix)) {
+    if (!ids.has(key.slice(prefix.length + 1))) removeStored(key);
+  }
+}
+
+function backupProjects(userId?: string, cloud?: FloorPlanProject[]) {
+  if (!userId) return readStored<FloorPlanProject[]>(STORAGE_KEYS.projects, []);
+  const { legacy, snapshot, drafts } = projectStorageKeys(userId);
+  const rows = new Map<string, FloorPlanProject>();
+  for (const row of cloud ?? []) rows.set(row.id, row);
+  if (!cloud) {
+    for (const key of projectSnapshotKeys(snapshot)) {
+      const row = readStored<FloorPlanProject | null>(key, null);
+      if (row) rows.set(row.id, row);
+    }
+  }
+  for (const key of [legacy, drafts]) {
+    for (const row of readStored<FloorPlanProject[]>(key, [])) {
+      if (cloud && rows.has(row.id)) {
+        const copyId = crypto.randomUUID();
+        rows.set(copyId, { ...row, id: copyId, name: `${row.name} (cópia local)` });
+      } else rows.set(row.id, row);
+    }
+  }
+  return [...rows.values()];
+}
+
 export interface BackupFile {
   app: 'OBra ENGEP';
   version: 2;
@@ -66,7 +112,7 @@ export function removeStored(key: string): void {
   localStorage.removeItem(key);
 }
 
-export function buildBackup(userId?: string): BackupFile {
+export function buildBackup(userId?: string, cloudProjects?: FloorPlanProject[]): BackupFile {
   return {
     app: 'OBra ENGEP',
     version: 2,
@@ -78,7 +124,7 @@ export function buildBackup(userId?: string): BackupFile {
       notes: readStored(STORAGE_KEYS.notebook, []),
       products: readStored(STORAGE_KEYS.products, []),
       checklists: readStored(STORAGE_KEYS.nrChecks, {}),
-      projects: readStored(userId ? `${STORAGE_KEYS.projects}:${userId}` : STORAGE_KEYS.projects, []),
+      projects: backupProjects(userId, cloudProjects),
       theme: readText(STORAGE_KEYS.theme),
       fontScale: Number(readText(STORAGE_KEYS.fontScale, '100')),
       username: readText(STORAGE_KEYS.username),
@@ -104,7 +150,14 @@ export function restoreBackup(raw: string, userId?: string): {
     if (data.notes) writeStored(STORAGE_KEYS.notebook, data.notes);
     if (data.products) writeStored(STORAGE_KEYS.products, data.products);
     if (data.checklists) writeStored(STORAGE_KEYS.nrChecks, data.checklists);
-    if (data.projects) writeStored(userId ? `${STORAGE_KEYS.projects}:${userId}` : STORAGE_KEYS.projects, data.projects);
+    if (data.projects) {
+      if (userId) {
+        const { drafts } = projectStorageKeys(userId);
+        const rows = new Map(readStored<FloorPlanProject[]>(drafts, []).map(row => [row.id, row]));
+        for (const row of data.projects) rows.set(row.id, row);
+        writeStored(drafts, [...rows.values()]);
+      } else writeStored(STORAGE_KEYS.projects, data.projects);
+    }
     if (data.theme) writeText(STORAGE_KEYS.theme, data.theme);
     if (data.fontScale) writeText(STORAGE_KEYS.fontScale, String(data.fontScale));
     if (data.username) writeText(STORAGE_KEYS.username, data.username);

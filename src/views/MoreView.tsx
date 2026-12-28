@@ -16,7 +16,7 @@ import { AlertBanner } from '../components/AlertBanner';
 import {
   disablePushNotifications, enablePushNotifications, notificationPermission, pushSupported, sendTestPush, subscriptionState, } from '../services/push';
 import { buildBackup, restoreBackup } from '../services/persistence';
-import { saveFeedback } from '../services/remoteRepository';
+import { loadBackupCollections, loadRemoteProjects, saveFeedback } from '../services/remoteRepository';
 import { getSupabaseSession, isSupabaseConfigured } from '../lib/supabase';
 import { exportToLocalCalendar, getGoogleCalendarUrl } from '../utils/calendarSync';
 import { CalendarCheck } from 'lucide-react';
@@ -98,14 +98,22 @@ export const MoreView: React.FC<MoreViewProps> = ({
     else setLocalNotes((current) => current.filter((note) => note.id !== id));
   };
 
-  const handleExportBackup = () => {
-    const blob = new Blob([JSON.stringify(buildBackup(userId ?? undefined), null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `OBra_ENGEP_Backup_${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleExportBackup = async () => {
+    try {
+      const remote = userId ? await Promise.all([loadRemoteProjects(userId), loadBackupCollections(userId)]) : null;
+      if (userId && (await getSupabaseSession()).user.id !== userId) return;
+      const backup = buildBackup(userId ?? undefined, remote?.[0]);
+      if (remote) Object.assign(backup.data, remote[1]);
+      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `OBra_ENGEP_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      setPushFeedback('Não foi possível carregar os dados da nuvem para exportar o backup.');
+    }
   };
 
   const handleImportBackup = async (file: File) => {

@@ -257,6 +257,8 @@ export interface FloorPlanProject {
   stage: 'estudo_preliminar' | 'executivo';
   scale: string; // e.g. "1:50"
   updatedAt: string;
+  /** Exact cloud timestamp; used only to validate a cached scene. */
+  remoteRevision?: string;
   walls: WallSegment[];
   rooms?: FloorPlanRoom[];
   openings: OpeningItem[];

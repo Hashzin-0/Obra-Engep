@@ -88,7 +88,7 @@ interface VoiceAgentOrbModalProps {
   onGuidingChange?: (guiding: boolean) => void;
   onNavigateToSection?: (section: 'inicio' | 'biblioteca' | 'favoritos' | 'mais') => void;
   onNavigateToModule?: (moduleId: ModuleId, itemId?: string) => void;
-  getProjectOverview?: () => Array<{ id: string; name: string; type: string; stage: string; updatedAt: string; walls: number; rooms: number; openings: number }>;
+  getProjectOverview?: () => Promise<Array<{ id: string; name: string; type: string; stage: string; updatedAt: string; walls: number; rooms: number; openings: number }>>;
   getCanvasAgent?: () => CanvasAgentApi | null;
   onVoiceUiChange?: (controls: { isVoiceMode: boolean; isMicrophoneMuted: boolean; startVoiceMode: () => void; toggleMicrophoneMute: () => void; exitVoiceMode: () => void }) => void;
 }
@@ -533,7 +533,7 @@ export const VoiceAgentOrbModal: React.FC<VoiceAgentOrbModalProps> = ({ isOpen, 
           console.info('[Gemini Live][Canvas] Element deletion completed.', { tool: call.name, kind, elementId: id, status: result.status });
         } else if (call.name === 'get_project_overview') {
           if (!getProjectOverview) throw new Error('O resumo dos projetos não está disponível nesta sessão.');
-          const projects = getProjectOverview();
+          const projects = await getProjectOverview();
           result = { status: projects.length ? 'ok' : 'no_results', count: projects.length, projects: projects.slice(0, 20) };
         } else if (call.name === 'highlight_ui_element') {
           const target = args.target;

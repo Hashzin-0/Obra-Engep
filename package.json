@@ -16,11 +16,11 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@vercel/functions": "3.11.0",
-    "date-fns": "^4.4.0",
     "@animateicons/react": "^0.13.0",
     "@google/genai": "^2.32.0",
     "@supabase/supabase-js": "^2.119.0",
+    "@vercel/functions": "3.11.0",
+    "date-fns": "^4.4.0",
     "date-fns-tz": "^3.2.0",
     "dotenv": "^18.0.9",
     "express": "^5.3.0",
@@ -28,26 +28,28 @@
     "jspdf": "^4.2.1",
     "lucide-react": "^0.546.0",
     "motion": "^14.10.0",
+    "next": "^16.4.5",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "ws": "^8.22.0",
-    "simple-liquid-glass": "5.7.0",
     "robot-heads": "^0.3.0",
-    "next": "^16.4.5"
+    "simple-liquid-glass": "5.7.0",
+    "three": "0.180.0",
+    "ws": "^8.22.0"
   },
   "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.4",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
+    "@types/three": "0.180.0",
     "@types/ws": "^8.18.2",
     "autoprefixer": "^10.6.2",
     "esbuild": "^0.28.2",
     "sharp": "^0.35.5",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@tailwindcss/postcss": "^4.3.4"
+    "typescript": "^7.0.2"
   },
   "allowScripts": {
     "@google/genai@2.32.0": false,

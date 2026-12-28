@@ -22,6 +22,7 @@ import {
 } from '@animateicons/react/lucide';
 import { Scale, CheckCircle2 } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
+import { HouseLayers } from '../components/house/HouseLayers';
 import { ModuleId, CalculationHistoryItem, ProjectDeadline } from '../types';
 import { calculateProjectProgress } from '../utils/projectProgress';
 
@@ -201,6 +202,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </span>
         </button>
       </section>
+
+      <HouseLayers />
 
       {/* Card: Continuar de onde parou (Wireframe Page 5: "Última calculadora Corrente: 17,29 A") */}
       <section>

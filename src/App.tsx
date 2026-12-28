@@ -9,6 +9,9 @@ import { pathForLibrarySection, pathForModule, pathForTab, resolveAppRoute } fro
 import type { Session } from '@supabase/supabase-js';
 import { ThemeProvider, useTheme } from './context/ThemeContext';
 import { TopHeader } from './components/TopHeader';
+import { VisualExperienceProvider } from './context/VisualExperience';
+import { VisualExperienceSettings } from './components/VisualExperienceSettings';
+import { HouseLayers } from './components/house/HouseLayers';
 import { HouseIcon as Home, BookOpenIcon as BookOpen, StarIcon as Star, SearchIcon as Search, MoonIcon as Moon, SunIcon as Sun, LaptopIcon as Laptop, UserRoundIcon as UserRound, LogInIcon as LogIn } from '@animateicons/react/lucide';
 import { MoreHorizontal, CalendarDays } from 'lucide-react';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -48,10 +51,10 @@ import {
   deleteProduct as deleteRemoteProduct,
   deleteProject as deleteRemoteProject,
   loadRemoteData,
-  loadSharedFavorites,
-  loadSharedProducts,
   importSharedFavorites,
   loadRemoteProjects,
+  loadRemoteProjectSummaries,
+  loadRemoteProject,
   pushLocalData,
   saveChecklist as saveRemoteChecklist,
   saveDeadline as saveRemoteDeadline,
@@ -64,13 +67,20 @@ import {
   savePushSubscription,
 } from './services/remoteRepository';
 import {
+  patchProjectSnapshot,
+  projectStorageKeys,
+  pruneProjectSnapshots,
   readStored,
+  removeStored,
   STORAGE_KEYS,
   writeStored,
 } from './services/persistence';
+import { createProjectSync, replaceProject, summarizeProject, type ProjectSummary } from './utils/projectSync';
 import { ensureUuid } from './utils/uuid';
 import { specialtyHref, specialtySites } from './utils/specialtySites';
-import { isSharedFavorite, localFavoriteCache, replaceSharedFavorites, favoriteKey, legacySnapshot, legacyMissing } from './utils/electricalFavorites';
+import { favoriteKey, legacyMissing } from './utils/electricalFavorites';
+import { clearForeignAccountCollections, createAccountCollections } from './services/accountCollections';
+import { changedFavorite, changedProduct } from './services/sharedCollectionTransport';
 import type { CanvasAgentApi } from './views/FloorPlanEditorView';
 
 type VoiceHeaderControls = {
@@ -85,7 +95,7 @@ export default function App() {
   return (
     <ThemeProvider>
       <Suspense fallback={<div className="min-h-screen flex items-center justify-center text-sm text-slate-400" role="status">Carregando aplicação...</div>}>
-        <AppShell />
+        <VisualExperienceProvider><AppShell /></VisualExperienceProvider>
       </Suspense>
     </ThemeProvider>
   );
@@ -128,9 +138,7 @@ function AppShell() {
       id: ensureUuid(item.id),
     }))
   );
-  const [favorites, setFavorites] = useState<FavoriteItem[]>(() =>
-    localFavoriteCache(readStored<FavoriteItem[]>(STORAGE_KEYS.favorites, []))
-  );
+  const [favorites, setFavorites] = useState<FavoriteItem[]>([]);
   const [notes, setNotes] = useState<NotebookNote[]>(() =>
     readStored<NotebookNote[]>(STORAGE_KEYS.notebook, []).map((note) => ({
       ...note,
@@ -139,12 +147,14 @@ function AppShell() {
   );
   const [products, setProducts] = useState<AutomotiveProductItem[]>([]);
   const [legacyProducts, setLegacyProducts] = useState<AutomotiveProductItem[]>([]);
-  const productVersion = useRef(0);
-  const productPending = useRef<Promise<void> | null>(null);
+  const collectionsRef = useRef<ReturnType<typeof createAccountCollections> | null>(null);
   const [checklists, setChecklists] = useState<Record<string, Record<string, boolean>>>(() =>
     readStored(STORAGE_KEYS.nrChecks, {})
   );
   const [projects, setProjects] = useState<FloorPlanProject[]>([]);
+  const [projectSummaries, setProjectSummaries] = useState<ProjectSummary[]>([]);
+  const [projectDrafts, setProjectDrafts] = useState<FloorPlanProject[]>([]);
+  const projectSync = useRef<ReturnType<typeof createProjectSync> | null>(null);
   const canvasAgentApiRef = useRef<CanvasAgentApi | null>(null);
   const registerCanvasAgentApi = useCallback((api: CanvasAgentApi | null) => {
     canvasAgentApiRef.current = api;
@@ -159,8 +169,6 @@ function AppShell() {
   const userIdRef = useRef<string | null>(null);
   const [legacyFavorites, setLegacyFavorites] = useState<FavoriteItem[]>([]);
   const [importBusy, setImportBusy] = useState(false);
-  const electricalVersion = useRef(0);
-  const electricalPending = useRef<Promise<void> | null>(null);
 
   const [authenticatedUser, setAuthenticatedUser] = useState<{ id: string; email?: string; name?: string; avatarUrl?: string } | null>(null);
   const [authResolved, setAuthResolved] = useState(false);
@@ -196,15 +204,19 @@ function AppShell() {
         avatarUrl: metadata.avatar_url || metadata.picture || undefined,
       } : null);
       const nextUserId = isGoogleUser && user ? user.id : null;
+      if (!nextUserId || userIdRef.current !== nextUserId) clearForeignAccountCollections(nextUserId);
       if (userIdRef.current !== nextUserId) {
         setRemoteReady(false);
+        projectSync.current?.stop();
+        projectSync.current = null;
         setProjects([]);
+        setProjectSummaries([]);
+        setProjectDrafts([]);
         setProducts([]);
-        productVersion.current++;
-        productPending.current = null;
-        electricalVersion.current++;
-        electricalPending.current = null;
-        setFavorites(localFavoriteCache);
+        setFavorites([]);
+        setLegacyFavorites([]);
+        setLegacyProducts([]);
+        setImportBusy(false);
       }
       userIdRef.current = nextUserId;
       setSessionUserId(nextUserId);
@@ -242,19 +254,18 @@ function AppShell() {
         const userId = session.user.id;
         userIdRef.current = userId;
 
-        const favoriteVersion = electricalVersion.current;
-        const productsVersion = productVersion.current;
         const remote = await loadRemoteData(userId);
-        if (cancelled) return;
+        if (cancelled || userIdRef.current !== userId) return;
 
+        // Older app versions wrote account rows to this browser-global key.
+        // Keep them recoverable, but require an explicit import on this account.
         const oldFavorites = readStored<FavoriteItem[]>(STORAGE_KEYS.favorites, []);
         const priorSnapshot = readStored<FavoriteItem[]>(legacyFavoritesKey, []);
-        const snapshot = legacySnapshot(priorSnapshot, oldFavorites);
-        let safeToRewriteLocalFavorites = snapshot.length === 0;
+        const snapshot = [...new Map([...priorSnapshot, ...oldFavorites].map(item => [favoriteKey(item), item])).values()];
         if (snapshot.length) {
           try {
-            localStorage.setItem(legacyFavoritesKey, JSON.stringify(snapshot));
-            safeToRewriteLocalFavorites = true;
+            writeStored(legacyFavoritesKey, snapshot);
+            localStorage.removeItem(STORAGE_KEYS.favorites);
           } catch {
             // Preserve the original browser cache if backup storage is unavailable.
           }
@@ -273,7 +284,6 @@ function AppShell() {
         const local = {
           deadlines: readStored<ProjectDeadline[]>(STORAGE_KEYS.deadlines, []),
           history: readStored<CalculationHistoryItem[]>(STORAGE_KEYS.history, []),
-          favorites: localFavoriteCache(oldFavorites),
           notes: readStored<NotebookNote[]>(STORAGE_KEYS.notebook, []),
           checklists: readStored<Record<string, Record<string, boolean>>>(STORAGE_KEYS.nrChecks, {}),
         };
@@ -286,13 +296,12 @@ function AppShell() {
         const localOnly = {
           deadlines: local.deadlines.filter((item) => !remote.deadlines.some((remoteItem) => remoteItem.id === item.id)),
           history: local.history.filter((item) => !remote.history.some((remoteItem) => remoteItem.id === item.id)),
-          favorites: local.favorites.filter((item) => !remote.favorites.some((remoteItem) => remoteItem.id === item.id)),
+          favorites: [],
           notes: local.notes.filter((item) => !remote.notes.some((remoteItem) => remoteItem.id === item.id)),
           products: [],
           checklists: Object.fromEntries(
             Object.entries(local.checklists).filter(([normId]) => !(normId in remote.checklists))
           ) as Record<string, Record<string, boolean>>,
-          projects: [],
         };
 
         const merged = {
@@ -300,24 +309,18 @@ function AppShell() {
           history: mergeById(remote.history, local.history)
             .sort((a, b) => b.timestamp - a.timestamp)
             .slice(0, 100),
-          favorites: mergeById(remote.favorites, local.favorites).sort((a, b) => b.addedAt - a.addedAt),
           notes: mergeById(remote.notes, local.notes).sort((a, b) => b.timestamp - a.timestamp),
-          products: remote.products,
           checklists: { ...local.checklists, ...remote.checklists },
 
         };
 
         setDeadlines(merged.deadlines);
         setHistoryItems(merged.history);
-        setFavorites((previous) => electricalVersion.current === favoriteVersion
-          ? merged.favorites : replaceSharedFavorites(merged.favorites, previous));
         setNotes(merged.notes);
-        if (productVersion.current === productsVersion) setProducts(merged.products);
         setChecklists(merged.checklists);
 
         writeStored(STORAGE_KEYS.deadlines, merged.deadlines);
         writeStored(STORAGE_KEYS.history, merged.history);
-        if (safeToRewriteLocalFavorites) writeStored(STORAGE_KEYS.favorites, localFavoriteCache(merged.favorites));
         writeStored(STORAGE_KEYS.notebook, merged.notes);
         writeStored(STORAGE_KEYS.nrChecks, merged.checklists);
 
@@ -329,9 +332,7 @@ function AppShell() {
         if (
           localOnly.deadlines.length ||
           localOnly.history.length ||
-          localOnly.favorites.length ||
           localOnly.notes.length ||
-          localOnly.products.length ||
           Object.keys(localOnly.checklists).length
         ) {
           await pushLocalData(userId, localOnly);
@@ -355,95 +356,57 @@ function AppShell() {
   }, [sessionUserId]);
 
   useEffect(() => {
-    if (!sessionUserId || !remoteReady) return;
+    if (!sessionUserId || !supabase) return;
     const id = sessionUserId;
-    let current: AbortController | null = null;
-    const refresh = async () => {
-      if (document.visibilityState !== 'visible' || current || userIdRef.current !== id || electricalPending.current) return;
-      const request = new AbortController();
-      const observedVersion = electricalVersion.current;
-      current = request;
-      try {
-        const rows = await loadSharedFavorites(id, request.signal);
-        if (request.signal.aborted || userIdRef.current !== id || observedVersion !== electricalVersion.current) return;
-        setFavorites((previous) => replaceSharedFavorites(previous, rows));
-      } catch {
-        // Background refresh must not replace another module's sync status.
-      } finally {
-        if (current === request) current = null;
-      }
-    };
-    const timer = window.setInterval(refresh, 20_000);
-    window.addEventListener('focus', refresh);
-    window.addEventListener('online', refresh);
-    document.addEventListener('visibilitychange', refresh);
+    const collections = createAccountCollections(supabase, id, () => userIdRef.current === id, {
+      favorites: setFavorites,
+      products: setProducts,
+      error: reportSyncError,
+    });
+    collectionsRef.current = collections;
     return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', refresh);
-      window.removeEventListener('online', refresh);
-      document.removeEventListener('visibilitychange', refresh);
-      current?.abort();
+      collections.dispose();
+      if (collectionsRef.current === collections) collectionsRef.current = null;
     };
-  }, [sessionUserId, remoteReady]);
+  }, [sessionUserId]);
 
   useEffect(() => {
-    if (!sessionUserId || !remoteReady) return;
-    const id = sessionUserId;
-    let current: AbortController | null = null;
-    const refresh = async () => {
-      if (document.visibilityState !== 'visible' || current || userIdRef.current !== id || productPending.current) return;
-      const request = new AbortController();
-      const version = productVersion.current;
-      current = request;
-      try {
-        const rows = await loadSharedProducts(id, request.signal);
-        if (!request.signal.aborted && userIdRef.current === id && version === productVersion.current) setProducts(rows);
-      } catch {
-        // A background refresh is retried on focus or reconnect.
-      } finally {
-        if (current === request) current = null;
-      }
-    };
-    const timer = window.setInterval(refresh, 20_000);
-    window.addEventListener('focus', refresh);
-    window.addEventListener('online', refresh);
-    document.addEventListener('visibilitychange', refresh);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', refresh);
-      window.removeEventListener('online', refresh);
-      document.removeEventListener('visibilitychange', refresh);
-      current?.abort();
-    };
-  }, [sessionUserId, remoteReady]);
+    // Personal products are only needed in the library and global search.
+    const collections = collectionsRef.current;
+    if (collections?.owner !== sessionUserId) return;
+    if (currentTab === 'biblioteca' || isSearchOpen) collections?.products.start();
+    else collections?.products.pause();
+  }, [sessionUserId, currentTab, isSearchOpen]);
 
   useEffect(() => {
-    if (!sessionUserId) {
-      setProjects([]);
-      return;
-    }
-
-    let cancelled = false;
-    const storageKey = `${STORAGE_KEYS.projects}:${sessionUserId}`;
-    const loadUserProjects = async () => {
-      try {
-        const [remoteProjects, localProjects] = await Promise.all([
-          loadRemoteProjects(sessionUserId),
-          Promise.resolve(readStored<FloorPlanProject[]>(storageKey, [])),
-        ]);
-        const remoteIds = new Set(remoteProjects.map((project) => project.id));
-        const localOnly = localProjects.filter((project) => !remoteIds.has(project.id));
-        const merged = [...remoteProjects, ...localOnly];
-        if (cancelled) return;
-        setProjects(merged);
-        writeStored(storageKey, merged);
-        await Promise.all(localOnly.map((project) => saveRemoteProject(sessionUserId, project)));
-      } catch (error) {
-        if (!cancelled) reportSyncError(error);
-      }
+    if (!sessionUserId) return;
+    const userId = sessionUserId;
+    const keys = projectStorageKeys(userId);
+    const sync = createProjectSync({
+      readCloud: () => loadRemoteProjectSummaries(userId),
+      readProject: id => loadRemoteProject(userId, id),
+      readSnapshot: id => readStored<FloorPlanProject | null>(`${keys.snapshot}:${id}`, null),
+      saveCloud: (project, mode) => saveRemoteProject(userId, project, mode),
+      deleteCloud: id => deleteRemoteProject(userId, id),
+      readLegacy: () => readStored<FloorPlanProject[]>(keys.legacy, []),
+      readDrafts: () => readStored<FloorPlanProject[]>(keys.drafts, []),
+      writeDrafts: rows => writeStored(keys.drafts, rows),
+      pruneSnapshot: ids => pruneProjectSnapshots(keys.snapshot, ids),
+      patchSnapshot: (id, project) => patchProjectSnapshot(keys.snapshot, id, project),
+      retireLegacy: () => removeStored(keys.legacy),
+      changed: (rows, drafts) => {
+        setProjectSummaries(rows);
+        setProjectDrafts(drafts);
+      },
+      synced: markSynced,
+      error: reportSyncError,
+    });
+    projectSync.current = sync;
+    void sync.start();
+    return () => {
+      sync.stop();
+      if (projectSync.current === sync) projectSync.current = null;
     };
-    void loadUserProjects();
-    return () => { cancelled = true; };
   }, [sessionUserId]);
 
   useEffect(() => {
@@ -530,104 +493,52 @@ function AppShell() {
     }
   };
 
-  const setSharedFavorite = (item: FavoriteItem, remove: boolean) => {
-    const id = userIdRef.current;
-    if (!id || !remoteReady || electricalPending.current) return;
-    electricalVersion.current++;
-    const operation = (remove ? deleteRemoteFavorite(id, item) : saveRemoteFavorite(id, item))
-      .then(() => {
-        if (userIdRef.current !== id) return;
-        setFavorites((previous) => {
-          const next = previous.filter((favorite) => favoriteKey(favorite) !== favoriteKey(item));
-          return remove ? next : [item, ...next];
-        });
-        markSynced();
-      })
-      .catch((failure) => { if (userIdRef.current === id) reportSyncError(failure); })
-      .finally(() => {
-        if (electricalPending.current === operation) {
-          electricalPending.current = null;
-          electricalVersion.current++;
-        }
-      });
-    electricalPending.current = operation;
-  };
-
-  const persistNonSharedFavorites = (items: FavoriteItem[]) => {
-    const old = readStored<FavoriteItem[]>(STORAGE_KEYS.favorites, []);
-    const snapshot = legacySnapshot(readStored<FavoriteItem[]>(legacyFavoritesKey, []), old);
-    try {
-      if (snapshot.length) localStorage.setItem(legacyFavoritesKey, JSON.stringify(snapshot));
-      writeStored(STORAGE_KEYS.favorites, localFavoriteCache(items));
-    } catch {
-      // Never clear local-only favorites if the backup could not be saved.
-    }
-  };
-
   const restoreLegacyFavorites = async () => {
+    const collections = collectionsRef.current;
     const id = userIdRef.current;
-    if (!id || !remoteReady || electricalPending.current || importBusy) return;
+    if (!id || collections?.owner !== id || !collections.favorites.ready() || importBusy) return;
     const pending = legacyMissing(legacyFavorites, favorites);
     if (!pending.length || !window.confirm(`Importar ${pending.length} favorito(s) antigos deste navegador para a conta atual? A lista local pode incluir favoritos removidos anteriormente.`)) return;
-    electricalVersion.current++;
+
     setImportBusy(true);
-    const work = (async () => {
-      try {
-        await importSharedFavorites(id, pending);
-        if (userIdRef.current !== id) return;
-        const rows = await loadSharedFavorites(id, new AbortController().signal);
-        if (userIdRef.current !== id) return;
-        setFavorites((previous) => replaceSharedFavorites(previous, rows));
-        const confirmed = new Set(rows.map(favoriteKey));
-        const keep = legacyFavorites.filter((item) => !confirmed.has(favoriteKey(item)));
-        localStorage.setItem(legacyFavoritesKey, JSON.stringify(keep));
-        setLegacyFavorites(keep);
-        markSynced();
-      } catch (error) {
-        if (userIdRef.current === id) reportSyncError(error);
-      }
-    })().finally(() => {
-      if (electricalPending.current === work) {
-        electricalPending.current = null;
-        electricalVersion.current++;
-      }
-      setImportBusy(false);
+    const inserted = new Set<string>();
+    const success = await collections.favorites.mutate(async () => {
+      const rows = await importSharedFavorites(id, pending);
+      const changes = rows.map(changedFavorite);
+      for (const change of changes) inserted.add(JSON.stringify([change.kind, change.id]));
+      return changes;
     });
-    electricalPending.current = work;
+    if (collectionsRef.current !== collections || userIdRef.current !== id) return;
+    if (success) {
+      const keep = legacyFavorites.filter((item) => !inserted.has(favoriteKey(item)));
+      try { writeStored(legacyFavoritesKey, keep); } catch { /* Keep the original backup if storage is unavailable. */ }
+      setLegacyFavorites(keep);
+      markSynced();
+    }
+    setImportBusy(false);
   };
 
-  const handleAddFavorite = (item: FavoriteItem) => {
-    const exists = favorites.find((favorite) => favoriteKey(favorite) === favoriteKey(item));
-    if (isSharedFavorite(item)) {
-      setSharedFavorite(item, Boolean(exists));
-      return;
-    }
-    const updated = exists
-      ? favorites.filter((favorite) => favorite.id !== item.id)
-      : [item, ...favorites];
-    setFavorites(updated);
-    persistNonSharedFavorites(updated);
-    if (userIdRef.current) {
-      void (exists ? deleteRemoteFavorite(userIdRef.current, item) : saveRemoteFavorite(userIdRef.current, item))
-        .then(markSynced)
-        .catch(reportSyncError);
-    }
+  const setFavorite = (item: FavoriteItem, remove?: boolean) => {
+    const id = userIdRef.current;
+    const collections = collectionsRef.current;
+    if (!id || collections?.owner !== id) return;
+    const deleting = remove ?? collections.favorites.has(item.type, item.id);
+    void collections.favorites.mutate(async () => {
+      if (deleting) {
+        await deleteRemoteFavorite(id, item);
+        return [{ kind: item.type, id: item.id, row: null }];
+      }
+      return [changedFavorite(await saveRemoteFavorite(id, item))];
+    }).then((written) => { if (written && userIdRef.current === id) markSynced(); });
   };
+
+  const handleAddFavorite = (item: FavoriteItem) => setFavorite(item);
 
   const isFavorite = (id: string) => favorites.some((favorite) => favorite.id === id);
 
   const handleRemoveFavorite = (id: string) => {
     const item = favorites.find((favorite) => favorite.id === id);
-    if (item && isSharedFavorite(item)) {
-      setSharedFavorite(item, true);
-      return;
-    }
-    const updated = favorites.filter((favorite) => favorite.id !== id);
-    setFavorites(updated);
-    persistNonSharedFavorites(updated);
-    if (userIdRef.current && item) {
-      void deleteRemoteFavorite(userIdRef.current, item).then(markSynced).catch(reportSyncError);
-    }
+    if (item) setFavorite(item, true);
   };
 
   const handleSaveNote = (note: NotebookNote) => {
@@ -648,31 +559,23 @@ function AppShell() {
     }
   };
 
-  const updateSharedProducts = (change: (id: string) => Promise<void>, commit: (current: AutomotiveProductItem[]) => AutomotiveProductItem[]) => {
+  const handleSaveProduct = (product: AutomotiveProductItem) => {
     const id = userIdRef.current;
-    if (!id || !remoteReady || productPending.current) return;
-    productVersion.current++;
-    const work = change(id).then(() => {
-      if (userIdRef.current !== id) return;
-      setProducts(commit);
-      markSynced();
-    }).catch((error) => { if (userIdRef.current === id) reportSyncError(error); }).finally(() => {
-      if (productPending.current === work) {
-        productPending.current = null;
-        productVersion.current++;
-      }
-    });
-    productPending.current = work;
+    const collections = collectionsRef.current;
+    if (!id || collections?.owner !== id) return;
+    void collections.products.mutate(async () => [changedProduct(await saveRemoteProduct(id, product))])
+      .then((written) => { if (written && userIdRef.current === id) markSynced(); });
   };
 
-  const handleSaveProduct = (product: AutomotiveProductItem) => updateSharedProducts(
-    (id) => saveRemoteProduct(id, product),
-    (entries) => [product, ...entries.filter((entry) => entry.id !== product.id)],
-  );
-  const handleDeleteProduct = (productId: string) => updateSharedProducts(
-    (id) => deleteRemoteProduct(id, productId),
-    (entries) => entries.filter((product) => product.id !== productId),
-  );
+  const handleDeleteProduct = (productId: string) => {
+    const id = userIdRef.current;
+    const collections = collectionsRef.current;
+    if (!id || collections?.owner !== id) return;
+    void collections.products.mutate(async () => {
+      await deleteRemoteProduct(id, productId);
+      return [{ kind: 'produto', id: productId, row: null }];
+    }).then((written) => { if (written && userIdRef.current === id) markSynced(); });
+  };
   const exportLegacyProducts = () => {
     const url = URL.createObjectURL(new Blob([JSON.stringify(legacyProducts, null, 2)], { type: 'application/json' }));
     const a = document.createElement('a');
@@ -698,24 +601,23 @@ function AppShell() {
   };
 
   const handleSaveProject = (project: FloorPlanProject) => {
-    const exists = projects.some((item) => item.id === project.id);
-    const updated = exists
-      ? projects.map((item) => (item.id === project.id ? project : item))
-      : [project, ...projects];
-    setProjects(updated);
-    if (userIdRef.current) writeStored(`${STORAGE_KEYS.projects}:${userIdRef.current}`, updated);
-    if (userIdRef.current) {
-      void saveRemoteProject(userIdRef.current, project).then(markSynced).catch(reportSyncError);
-    }
+    if (projectSync.current) void projectSync.current.save(project);
+    else setProjects(rows => replaceProject(rows, project));
+  };
+
+  const handleRecoverProject = (draft: FloorPlanProject) => {
+    const sync = projectSync.current;
+    if (!sync) return;
+    const copy = { ...draft, id: ensureUuid(), name: `${draft.name} (cópia recuperada)` };
+    void sync.save(copy).then(saved => {
+      if (saved) sync.discardDraft(draft.id);
+    });
+    return copy;
   };
 
   const handleDeleteProject = (id: string) => {
-    const updated = projects.filter((project) => project.id !== id);
-    setProjects(updated);
-    if (userIdRef.current) writeStored(`${STORAGE_KEYS.projects}:${userIdRef.current}`, updated);
-    if (userIdRef.current) {
-      void deleteRemoteProject(userIdRef.current, id).then(markSynced).catch(reportSyncError);
-    }
+    if (projectSync.current) void projectSync.current.remove(id);
+    else setProjects(rows => rows.filter(project => project.id !== id));
   };
 
   const handleNavigateModule = (moduleId: ModuleId, subItem?: string) => {
@@ -805,6 +707,9 @@ function AppShell() {
       return;
     }
     userIdRef.current = null;
+    clearForeignAccountCollections(null);
+    setFavorites([]);
+    setProducts([]);
     setRemoteReady(false);
     setSessionUserId(null);
   };
@@ -830,7 +735,8 @@ function AppShell() {
             <div className="absolute -bottom-36 -left-24 h-96 w-96 rounded-full bg-[#3DD68C]/10 blur-3xl" />
             <div className="absolute inset-0 opacity-[0.035]" style={{ backgroundImage: 'linear-gradient(rgba(100,116,139,.6) 1px, transparent 1px), linear-gradient(90deg, rgba(100,116,139,.6) 1px, transparent 1px)', backgroundSize: '34px 34px' }} />
           </div>
-          <section className="relative z-10 w-full max-w-md text-center">
+          <div className={`relative z-10 w-full ${pathname === '/' ? 'ob-house-welcome' : 'max-w-md'}`}>
+          <section className="relative w-full max-w-md text-center">
             <div className="mx-auto mb-7 flex h-16 w-16 items-center justify-center rounded-[22px] border border-[#5B9BFF]/30 bg-[#1F66D6]/10 shadow-sm">
               <span className="text-2xl font-black tracking-tighter text-[#5B9BFF]">OE</span>
             </div>
@@ -857,7 +763,10 @@ function AppShell() {
             <div className="mt-7 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-[11px] font-medium text-slate-500 dark:text-[#8292AA]">
               <span>Calculadoras técnicas</span><span>Normas e manuais</span><span>Projetos e plantas</span>
             </div>
+          {pathname === '/' && <VisualExperienceSettings />}
           </section>
+          {pathname === '/' && <HouseLayers />}
+          </div>
         </main>
         <footer className="relative z-10 px-5 pb-6 text-center text-[10px] text-slate-400 dark:text-slate-600">OBra ENGEP · Ambiente técnico integrado</footer>
       </div>
@@ -884,6 +793,7 @@ function AppShell() {
         aria-label="Navegação e ações rápidas"
         className={`max-w-4xl w-full mx-auto px-4 pt-3 pb-1`}
       >
+        <VisualExperienceSettings />
         <div className="app-navigation-panel w-full border p-2">
           <nav aria-label="Abas principais" className="grid grid-cols-4 gap-1">
             {([
@@ -951,7 +861,10 @@ function AppShell() {
             onToggleMicrophoneMute={voiceHeaderControls?.toggleMicrophoneMute}
             onExitVoiceMode={voiceHeaderControls?.exitVoiceMode}
             deadlines={deadlines}
-            projects={projects}
+            projects={sessionUserId ? projectSummaries : projects.map(summarizeProject)}
+            onOpenProject={id => projectSync.current?.open(id) ?? Promise.resolve(projects.find(row => row.id === id) ?? null)}
+            recoveryDrafts={projectDrafts}
+            onRecoverProject={handleRecoverProject}
             onSaveProject={handleSaveProject}
             onDeleteProject={handleDeleteProject}
             onRegisterAgentApi={registerCanvasAgentApi}
@@ -1057,7 +970,12 @@ function AppShell() {
         onNavigateToSection={handleTabChange}
         onNavigateToModule={handleNavigateModule}
         getCanvasAgent={() => canvasAgentApiRef.current}
-        getProjectOverview={() => projects.map((project) => ({
+        getProjectOverview={async () => {
+          const userId = userIdRef.current;
+          // Only fetch scene counts when the user asks the robot for them.
+          const data = userId ? await loadRemoteProjects(userId) : projects;
+          if (userIdRef.current !== userId) return [];
+          return data.map((project) => ({
           id: project.id,
           name: project.name,
           type: project.type,
@@ -1066,7 +984,8 @@ function AppShell() {
           walls: project.walls.length,
           rooms: project.rooms?.length ?? 0,
           openings: project.openings.length,
-        }))}
+          }));
+        }}
       />
 
       <OnboardingModal
