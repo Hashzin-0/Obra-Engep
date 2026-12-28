@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import type { ProjectSummary } from '../utils/projectSync';
 import {
   AppSettings,
   AutomotiveProductItem,
@@ -240,7 +241,7 @@ export async function loadLibraryItems(): Promise<RemoteLibrary> {
 
 export async function loadRemoteData(userId: string) {
   const db = client();
-  const [deadlines, history, favorites, notes, products, checklists, settings, projects] =
+  const [deadlines, history, favorites, notes, products, checklists, settings] =
     await Promise.all([
       db.from('deadlines').select('*').eq('user_id', userId).order('due_date', { ascending: true }),
       db.from('calculation_history').select('*').eq('user_id', userId).order('created_at', { ascending: false }).limit(100),
@@ -249,10 +250,9 @@ export async function loadRemoteData(userId: string) {
       db.from('products').select('*').eq('user_id', userId).order('created_at', { ascending: false }),
       db.from('checklists').select('*').eq('user_id', userId),
       db.from('app_settings').select('*').eq('user_id', userId).maybeSingle(),
-      db.from('projects').select('*').eq('user_id', userId).order('updated_at', { ascending: false }),
     ]);
 
-  const firstError = [deadlines, history, favorites, notes, products, checklists, settings, projects].find(
+  const firstError = [deadlines, history, favorites, notes, products, checklists, settings].find(
     (result) => result.error
   )?.error;
   if (firstError) throw new Error(firstError.message);
@@ -274,7 +274,6 @@ export async function loadRemoteData(userId: string) {
           defaultProjectId: settings.data.default_project_id ?? undefined,
         } satisfies AppSettings)
       : null,
-    projects: (projects.data ?? []).map(mapProject),
   };
 }
 
@@ -496,6 +495,27 @@ export async function saveSettings(userId: string, settings: AppSettings) {
   if (error) throw new Error(error.message);
 }
 
+export async function loadRemoteProjectSummaries(userId: string): Promise<ProjectSummary[]> {
+  const { data, error } = await client()
+    .from('projects')
+    .select('id,name,type,stage,scale,updated_at')
+    .eq('user_id', userId)
+    .order('updated_at', { ascending: false })
+    .order('id', { ascending: true });
+  if (error) throw new Error(error.message);
+  return (data ?? []).map(row => ({
+    id: row.id, name: row.name, type: row.type, stage: row.stage, scale: row.scale,
+    updatedAt: row.updated_at ? new Date(row.updated_at).toLocaleDateString('pt-BR') : '',
+  }));
+}
+
+export async function loadRemoteProject(userId: string, id: string): Promise<FloorPlanProject | null> {
+  const { data, error } = await client().from('projects').select('*')
+    .eq('user_id', userId).eq('id', id).maybeSingle();
+  if (error) throw new Error(error.message);
+  return data ? mapProject(data) : null;
+}
+
 export async function loadRemoteProjects(userId: string): Promise<FloorPlanProject[]> {
   const { data, error } = await client()
     .from('projects')
@@ -506,9 +526,8 @@ export async function loadRemoteProjects(userId: string): Promise<FloorPlanProje
   return (data ?? []).map(mapProject);
 }
 
-export async function saveProject(userId: string, project: FloorPlanProject) {
-  const { error } = await client().from('projects').upsert(
-    {
+export async function saveProject(userId: string, project: FloorPlanProject, mode: 'create' | 'update') {
+  const row = {
       id: project.id,
       user_id: userId,
       name: project.name,
@@ -527,10 +546,16 @@ export async function saveProject(userId: string, project: FloorPlanProject) {
         isNightMode: project.isNightMode ?? false,
         deadlines: project.deadlines ?? [],
       },
-    },
-    { onConflict: 'id' }
-  );
+  };
+  const table = client().from('projects');
+  if (mode === 'create') {
+    const { error } = await table.insert(row);
+    if (error) throw new Error(error.message);
+    return;
+  }
+  const { data, error } = await table.update(row).eq('id', project.id).eq('user_id', userId).select('id').maybeSingle();
   if (error) throw new Error(error.message);
+  if (!data) throw new Error('A planta não está mais na nuvem. A edição ficou guardada em Rascunhos deste aparelho.');
 }
 
 export async function deleteProject(userId: string, id: string) {
@@ -590,7 +615,6 @@ export async function pushLocalData(
     notes: NotebookNote[];
     products: AutomotiveProductItem[];
     checklists: Record<string, Record<string, boolean>>;
-    projects: FloorPlanProject[];
   }
 ) {
   await Promise.allSettled([
@@ -602,7 +626,6 @@ export async function pushLocalData(
     ...Object.entries(data.checklists).map(([normId, items]) =>
       saveChecklist(userId, normId, items)
     ),
-    ...data.projects.map((item) => saveProject(userId, item)),
   ]);
 }
 

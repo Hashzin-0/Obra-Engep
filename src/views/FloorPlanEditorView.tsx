@@ -60,6 +60,8 @@ export interface CanvasAgentApi {
   deleteElement: (kind: CanvasAgentKind, id: string, confirmed: boolean) => Record<string, unknown>;
 }
 
+import type { ProjectSummary } from '../utils/projectSync';
+
 interface FloorPlanEditorViewProps {
   onRegisterAgentApi?: (api: CanvasAgentApi | null) => void;
   onOpenCalendarModal?: () => void;
@@ -71,7 +73,10 @@ interface FloorPlanEditorViewProps {
   onToggleMicrophoneMute?: () => void;
   onExitVoiceMode?: () => void;
   deadlines?: ProjectDeadline[];
-  projects?: FloorPlanProject[];
+  projects?: ProjectSummary[];
+  onOpenProject: (id: string) => Promise<FloorPlanProject | null>;
+  recoveryDrafts?: FloorPlanProject[];
+  onRecoverProject?: (draft: FloorPlanProject) => FloorPlanProject | undefined;
   onSaveProject?: (project: FloorPlanProject) => void;
   onDeleteProject?: (id: string) => void;
 }
@@ -100,6 +105,9 @@ export const FloorPlanEditorView: React.FC<FloorPlanEditorViewProps> = ({
   onExitVoiceMode,
   deadlines = [],
   projects = [],
+  onOpenProject,
+  recoveryDrafts = [],
+  onRecoverProject,
   onSaveProject,
   onDeleteProject,
   onRegisterAgentApi,
@@ -108,7 +116,7 @@ export const FloorPlanEditorView: React.FC<FloorPlanEditorViewProps> = ({
   const isDark = resolvedTheme === 'dark';
 
   const [project, setProject] = useState<FloorPlanProject>(() =>
-    ensureProjectLevels(projects[0] ?? createEmptyProject())
+    ensureProjectLevels(createEmptyProject())
   );
 
   const [activeLevelId, setActiveLevelId] = useState(project.activeLevelId ?? 'ground-floor');
@@ -149,14 +157,43 @@ export const FloorPlanEditorView: React.FC<FloorPlanEditorViewProps> = ({
   const [stage, setStage] = useState<'estudo_preliminar' | 'executivo'>(project.stage);
   const [pendingRoomId, setPendingRoomId] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (projects.length > 0 && !projects.some((item) => item.id === project.id)) {
-      const next = ensureProjectLevels(projects[0]);
-      setProject(next); setActiveLevelId(next.activeLevelId ?? 'ground-floor'); setIsNightMode(next.isNightMode ?? false);
-      setHistory([next]); setHistoryIndex(0); setStage(next.stage);
-      
+  const projectOpen = useRef(onOpenProject);
+  projectOpen.current = onOpenProject;
+  const openToken = useRef(0);
+  const didChooseProject = useRef(false);
+  const [openingProject, setOpeningProject] = useState(false);
+  const [openNotice, setOpenNotice] = useState<string | null>(null);
+  const showProject = (next: FloorPlanProject) => {
+    const normalized = ensureProjectLevels(next);
+    setProject(normalized); setActiveLevelId(normalized.activeLevelId ?? 'ground-floor');
+    setIsNightMode(normalized.isNightMode ?? false);
+    setHistory([normalized]); setHistoryIndex(0); setStage(normalized.stage);
+  };
+  const openProject = async (id: string) => {
+    didChooseProject.current = true;
+    const token = ++openToken.current;
+    setOpeningProject(true);
+    setOpenNotice(null);
+    try {
+      const next = await projectOpen.current(id);
+      if (openToken.current === token && next) showProject(next);
+    } catch (error) {
+      if (openToken.current === token) setOpenNotice(error instanceof Error ? error.message : 'Não foi possível abrir a planta.');
+    } finally {
+      if (openToken.current === token) setOpeningProject(false);
     }
-  }, [projects, project.id]);
+  };
+  const cancelOpening = () => {
+    didChooseProject.current = true;
+    openToken.current++;
+    setOpeningProject(false);
+  };
+
+  const firstProjectId = projects[0]?.id;
+  useEffect(() => {
+    if (firstProjectId && !didChooseProject.current) void openProject(firstProjectId);
+  }, [firstProjectId]);
+  useEffect(() => () => { openToken.current++; didChooseProject.current = false; }, []);
 
   // Drawing state
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -176,6 +213,7 @@ export const FloorPlanEditorView: React.FC<FloorPlanEditorViewProps> = ({
 
   // Push state to undo history
   const updateProjectState = (newProject: FloorPlanProject) => {
+    cancelOpening();
     const levelId = newProject.activeLevelId ?? activeLevelId;
     // Capture the changed top-level arrays before normalization. Normalizing first
     // would restore the stale active-level snapshot and silently discard new items.
@@ -1225,15 +1263,7 @@ export const FloorPlanEditorView: React.FC<FloorPlanEditorViewProps> = ({
           <div className="flex items-center gap-2 flex-wrap">
             <select
               value={project.id}
-              onChange={(event) => {
-                const selected = projects.find((item) => item.id === event.target.value);
-                if (selected) {
-                  const normalized = ensureProjectLevels(selected);
-                  setProject(normalized); setActiveLevelId(normalized.activeLevelId ?? 'ground-floor'); setIsNightMode(normalized.isNightMode ?? false);
-                  setHistory([normalized]); setHistoryIndex(0); setStage(normalized.stage);
-                  
-                }
-              }}
+              onChange={(event) => { void openProject(event.target.value); }}
               className="bg-transparent text-sm font-bold text-white outline-none border border-[#2A3A55] rounded-lg px-2 py-1"
               aria-label="Selecionar projeto"
             >
@@ -1254,6 +1284,27 @@ export const FloorPlanEditorView: React.FC<FloorPlanEditorViewProps> = ({
               {stage === 'estudo_preliminar' ? 'Estudo Preliminar' : 'Executivo'}
             </span>
           </div>
+          {openingProject && <span role="status" className="text-xs text-[#9FB0C8]">Abrindo planta…</span>}
+          {openNotice && <span role="status" className="text-xs text-[#F87171]">{openNotice}</span>}
+          {!!recoveryDrafts.length && onRecoverProject && (
+            <details className="mt-1 text-xs text-[#9FB0C8]">
+              <summary>Rascunhos deste aparelho ({recoveryDrafts.length})</summary>
+              <ul className="space-y-1 py-1">
+                {recoveryDrafts.map(draft => (
+                  <li key={draft.id}>
+                    <button type="button" className="underline" onClick={() => {
+                      cancelOpening();
+                      const copy = onRecoverProject(draft);
+                      if (!copy) return;
+                      const next = ensureProjectLevels(copy);
+                      setProject(next); setActiveLevelId(next.activeLevelId ?? 'ground-floor');
+                      setIsNightMode(next.isNightMode ?? false); setHistory([next]); setHistoryIndex(0); setStage(next.stage);
+                    }}>Recuperar como cópia: {draft.name}</button>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
           <span className="text-xs text-[#9FB0C8]">
             Escala fixa: {project.scale} · 40 px = 1,00 m · Grade 20 cm
           </span>
@@ -1285,6 +1336,7 @@ export const FloorPlanEditorView: React.FC<FloorPlanEditorViewProps> = ({
             onClick={() => {
               const name = window.prompt('Nome do novo projeto:', 'Novo projeto');
               if (!name?.trim()) return;
+              cancelOpening();
               const created = ensureProjectLevels({ ...createEmptyProject(), name: name.trim() });
               setProject(created); setActiveLevelId(created.activeLevelId ?? 'ground-floor'); setIsNightMode(created.isNightMode ?? false);
               setHistory([created]);
@@ -1301,6 +1353,7 @@ export const FloorPlanEditorView: React.FC<FloorPlanEditorViewProps> = ({
           <button
             onClick={() => {
               
+              cancelOpening();
               onSaveProject?.(project);
             }}
             className="p-2 rounded-xl bg-[#3DD68C] text-[#101827]"
@@ -1313,11 +1366,10 @@ export const FloorPlanEditorView: React.FC<FloorPlanEditorViewProps> = ({
               onClick={() => {
                 if (!window.confirm(`Excluir o projeto "${project.name}"?`)) return;
                 onDeleteProject(project.id);
-                const next = ensureProjectLevels(projects.find((item) => item.id !== project.id) ?? createEmptyProject());
-                setProject(next); setActiveLevelId(next.activeLevelId ?? 'ground-floor'); setIsNightMode(next.isNightMode ?? false);
-                setHistory([next]);
-                setHistoryIndex(0);
-                setStage(next.stage);
+                const next = projects.find(item => item.id !== project.id);
+                showProject(createEmptyProject());
+                if (next) void openProject(next.id);
+                else cancelOpening();
               }}
               className="p-2 rounded-xl border border-[#2A3A55] text-[#F87171] hover:text-white"
               aria-label="Excluir projeto"

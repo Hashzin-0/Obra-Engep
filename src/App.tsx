@@ -55,6 +55,8 @@ import {
   loadSharedProducts,
   importSharedFavorites,
   loadRemoteProjects,
+  loadRemoteProjectSummaries,
+  loadRemoteProject,
   pushLocalData,
   saveChecklist as saveRemoteChecklist,
   saveDeadline as saveRemoteDeadline,
@@ -67,10 +69,15 @@ import {
   savePushSubscription,
 } from './services/remoteRepository';
 import {
+  patchProjectSnapshot,
+  projectStorageKeys,
+  pruneProjectSnapshots,
   readStored,
+  removeStored,
   STORAGE_KEYS,
   writeStored,
 } from './services/persistence';
+import { createProjectSync, replaceProject, summarizeProject, type ProjectSummary } from './utils/projectSync';
 import { ensureUuid } from './utils/uuid';
 import { specialtyHref, specialtySites } from './utils/specialtySites';
 import { isSharedFavorite, localFavoriteCache, replaceSharedFavorites, favoriteKey, legacySnapshot, legacyMissing } from './utils/electricalFavorites';
@@ -148,6 +155,9 @@ function AppShell() {
     readStored(STORAGE_KEYS.nrChecks, {})
   );
   const [projects, setProjects] = useState<FloorPlanProject[]>([]);
+  const [projectSummaries, setProjectSummaries] = useState<ProjectSummary[]>([]);
+  const [projectDrafts, setProjectDrafts] = useState<FloorPlanProject[]>([]);
+  const projectSync = useRef<ReturnType<typeof createProjectSync> | null>(null);
   const canvasAgentApiRef = useRef<CanvasAgentApi | null>(null);
   const registerCanvasAgentApi = useCallback((api: CanvasAgentApi | null) => {
     canvasAgentApiRef.current = api;
@@ -201,7 +211,11 @@ function AppShell() {
       const nextUserId = isGoogleUser && user ? user.id : null;
       if (userIdRef.current !== nextUserId) {
         setRemoteReady(false);
+        projectSync.current?.stop();
+        projectSync.current = null;
         setProjects([]);
+        setProjectSummaries([]);
+        setProjectDrafts([]);
         setProducts([]);
         productVersion.current++;
         productPending.current = null;
@@ -295,7 +309,6 @@ function AppShell() {
           checklists: Object.fromEntries(
             Object.entries(local.checklists).filter(([normId]) => !(normId in remote.checklists))
           ) as Record<string, Record<string, boolean>>,
-          projects: [],
         };
 
         const merged = {
@@ -421,32 +434,33 @@ function AppShell() {
   }, [sessionUserId, remoteReady]);
 
   useEffect(() => {
-    if (!sessionUserId) {
-      setProjects([]);
-      return;
-    }
-
-    let cancelled = false;
-    const storageKey = `${STORAGE_KEYS.projects}:${sessionUserId}`;
-    const loadUserProjects = async () => {
-      try {
-        const [remoteProjects, localProjects] = await Promise.all([
-          loadRemoteProjects(sessionUserId),
-          Promise.resolve(readStored<FloorPlanProject[]>(storageKey, [])),
-        ]);
-        const remoteIds = new Set(remoteProjects.map((project) => project.id));
-        const localOnly = localProjects.filter((project) => !remoteIds.has(project.id));
-        const merged = [...remoteProjects, ...localOnly];
-        if (cancelled) return;
-        setProjects(merged);
-        writeStored(storageKey, merged);
-        await Promise.all(localOnly.map((project) => saveRemoteProject(sessionUserId, project)));
-      } catch (error) {
-        if (!cancelled) reportSyncError(error);
-      }
+    if (!sessionUserId) return;
+    const userId = sessionUserId;
+    const keys = projectStorageKeys(userId);
+    const sync = createProjectSync({
+      readCloud: () => loadRemoteProjectSummaries(userId),
+      readProject: id => loadRemoteProject(userId, id),
+      saveCloud: (project, mode) => saveRemoteProject(userId, project, mode),
+      deleteCloud: id => deleteRemoteProject(userId, id),
+      readLegacy: () => readStored<FloorPlanProject[]>(keys.legacy, []),
+      readDrafts: () => readStored<FloorPlanProject[]>(keys.drafts, []),
+      writeDrafts: rows => writeStored(keys.drafts, rows),
+      pruneSnapshot: ids => pruneProjectSnapshots(keys.snapshot, ids),
+      patchSnapshot: (id, project) => patchProjectSnapshot(keys.snapshot, id, project),
+      retireLegacy: () => removeStored(keys.legacy),
+      changed: (rows, drafts) => {
+        setProjectSummaries(rows);
+        setProjectDrafts(drafts);
+      },
+      synced: markSynced,
+      error: reportSyncError,
+    });
+    projectSync.current = sync;
+    void sync.start();
+    return () => {
+      sync.stop();
+      if (projectSync.current === sync) projectSync.current = null;
     };
-    void loadUserProjects();
-    return () => { cancelled = true; };
   }, [sessionUserId]);
 
   useEffect(() => {
@@ -701,24 +715,23 @@ function AppShell() {
   };
 
   const handleSaveProject = (project: FloorPlanProject) => {
-    const exists = projects.some((item) => item.id === project.id);
-    const updated = exists
-      ? projects.map((item) => (item.id === project.id ? project : item))
-      : [project, ...projects];
-    setProjects(updated);
-    if (userIdRef.current) writeStored(`${STORAGE_KEYS.projects}:${userIdRef.current}`, updated);
-    if (userIdRef.current) {
-      void saveRemoteProject(userIdRef.current, project).then(markSynced).catch(reportSyncError);
-    }
+    if (projectSync.current) void projectSync.current.save(project);
+    else setProjects(rows => replaceProject(rows, project));
+  };
+
+  const handleRecoverProject = (draft: FloorPlanProject) => {
+    const sync = projectSync.current;
+    if (!sync) return;
+    const copy = { ...draft, id: ensureUuid(), name: `${draft.name} (cópia recuperada)` };
+    void sync.save(copy).then(saved => {
+      if (saved) sync.discardDraft(draft.id);
+    });
+    return copy;
   };
 
   const handleDeleteProject = (id: string) => {
-    const updated = projects.filter((project) => project.id !== id);
-    setProjects(updated);
-    if (userIdRef.current) writeStored(`${STORAGE_KEYS.projects}:${userIdRef.current}`, updated);
-    if (userIdRef.current) {
-      void deleteRemoteProject(userIdRef.current, id).then(markSynced).catch(reportSyncError);
-    }
+    if (projectSync.current) void projectSync.current.remove(id);
+    else setProjects(rows => rows.filter(project => project.id !== id));
   };
 
   const handleNavigateModule = (moduleId: ModuleId, subItem?: string) => {
@@ -959,7 +972,10 @@ function AppShell() {
             onToggleMicrophoneMute={voiceHeaderControls?.toggleMicrophoneMute}
             onExitVoiceMode={voiceHeaderControls?.exitVoiceMode}
             deadlines={deadlines}
-            projects={projects}
+            projects={sessionUserId ? projectSummaries : projects.map(summarizeProject)}
+            onOpenProject={id => projectSync.current?.open(id) ?? Promise.resolve(projects.find(row => row.id === id) ?? null)}
+            recoveryDrafts={projectDrafts}
+            onRecoverProject={handleRecoverProject}
             onSaveProject={handleSaveProject}
             onDeleteProject={handleDeleteProject}
             onRegisterAgentApi={registerCanvasAgentApi}
@@ -1065,7 +1081,12 @@ function AppShell() {
         onNavigateToSection={handleTabChange}
         onNavigateToModule={handleNavigateModule}
         getCanvasAgent={() => canvasAgentApiRef.current}
-        getProjectOverview={() => projects.map((project) => ({
+        getProjectOverview={async () => {
+          const userId = userIdRef.current;
+          // Only fetch scene counts when the user asks the robot for them.
+          const data = userId ? await loadRemoteProjects(userId) : projects;
+          if (userIdRef.current !== userId) return [];
+          return data.map((project) => ({
           id: project.id,
           name: project.name,
           type: project.type,
@@ -1074,7 +1095,8 @@ function AppShell() {
           walls: project.walls.length,
           rooms: project.rooms?.length ?? 0,
           openings: project.openings.length,
-        }))}
+          }));
+        }}
       />
 
       <OnboardingModal
