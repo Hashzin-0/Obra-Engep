@@ -9,6 +9,7 @@ import { pathForLibrarySection, pathForModule, pathForTab, resolveAppRoute } fro
 import type { Session } from '@supabase/supabase-js';
 import { ThemeProvider, useTheme } from './context/ThemeContext';
 import { TopHeader } from './components/TopHeader';
+import { HouseLayers } from './components/house/HouseLayers';
 import { HouseIcon as Home, BookOpenIcon as BookOpen, StarIcon as Star, SearchIcon as Search, MoonIcon as Moon, SunIcon as Sun, LaptopIcon as Laptop, UserRoundIcon as UserRound, LogInIcon as LogIn } from '@animateicons/react/lucide';
 import { MoreHorizontal, CalendarDays } from 'lucide-react';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -830,7 +831,8 @@ function AppShell() {
             <div className="absolute -bottom-36 -left-24 h-96 w-96 rounded-full bg-[#3DD68C]/10 blur-3xl" />
             <div className="absolute inset-0 opacity-[0.035]" style={{ backgroundImage: 'linear-gradient(rgba(100,116,139,.6) 1px, transparent 1px), linear-gradient(90deg, rgba(100,116,139,.6) 1px, transparent 1px)', backgroundSize: '34px 34px' }} />
           </div>
-          <section className="relative z-10 w-full max-w-md text-center">
+          <div className={`relative z-10 w-full ${pathname === '/' ? 'ob-house-welcome' : 'max-w-md'}`}>
+          <section className="relative w-full max-w-md text-center">
             <div className="mx-auto mb-7 flex h-16 w-16 items-center justify-center rounded-[22px] border border-[#5B9BFF]/30 bg-[#1F66D6]/10 shadow-sm">
               <span className="text-2xl font-black tracking-tighter text-[#5B9BFF]">OE</span>
             </div>
@@ -858,6 +860,8 @@ function AppShell() {
               <span>Calculadoras técnicas</span><span>Normas e manuais</span><span>Projetos e plantas</span>
             </div>
           </section>
+          {pathname === '/' && <HouseLayers />}
+          </div>
         </main>
         <footer className="relative z-10 px-5 pb-6 text-center text-[10px] text-slate-400 dark:text-slate-600">OBra ENGEP · Ambiente técnico integrado</footer>
       </div>
