@@ -1,13 +1,6 @@
 import type * as Three from 'three';
 
-export type HouseLayer='all'|'power'|'water';
-
-export function houseCut(ratio:number,width:number){
- return Math.round(Math.max(0,Math.min(1,Number.isFinite(ratio)?ratio:.55))*Math.max(0,Math.floor(width)));
-}
-export function houseCutFromPointer(x:number,left:number,width:number){
- return width>0?Math.max(0,Math.min(1,(x-left)/width)):.55;
-}
+import {houseCut,type HouseLayer} from './house-cut';
 
 export function mountHouse(T:typeof Three,host:HTMLElement,onFailure:()=>void){
  const renderer=new T.WebGLRenderer({antialias:true,alpha:true,powerPreference:'low-power'});
@@ -163,5 +156,5 @@ export function mountHouse(T:typeof Three,host:HTMLElement,onFailure:()=>void){
  }
  const observer=new ResizeObserver(resize);observer.observe(host);resize();
  document.addEventListener('visibilitychange',invalidate);
- return {set(r:number,value:HouseLayer){ratio=r;layer=value;invalidate();},play(){interactive=true;last=performance.now();invalidate();},dispose};
+ return {set(r:number,value:HouseLayer){ratio=r;layer=value;invalidate();},play(animate=true){interactive=true;if(!animate)angleProgress=1;last=performance.now();invalidate();},dispose};
 }

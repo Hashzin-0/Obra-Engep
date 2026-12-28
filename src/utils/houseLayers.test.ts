@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {houseCut,houseCutFromPointer} from '../components/house/house-scene';
+import {houseCut,houseCutFromPointer} from '../components/house/house-cut';
 
 test('split clips outside the stage and at the device edges',()=>{
  for (const width of [370,960]) {

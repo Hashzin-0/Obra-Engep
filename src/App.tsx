@@ -9,6 +9,8 @@ import { pathForLibrarySection, pathForModule, pathForTab, resolveAppRoute } fro
 import type { Session } from '@supabase/supabase-js';
 import { ThemeProvider, useTheme } from './context/ThemeContext';
 import { TopHeader } from './components/TopHeader';
+import { VisualExperienceProvider } from './context/VisualExperience';
+import { VisualExperienceSettings } from './components/VisualExperienceSettings';
 import { HouseLayers } from './components/house/HouseLayers';
 import { HouseIcon as Home, BookOpenIcon as BookOpen, StarIcon as Star, SearchIcon as Search, MoonIcon as Moon, SunIcon as Sun, LaptopIcon as Laptop, UserRoundIcon as UserRound, LogInIcon as LogIn } from '@animateicons/react/lucide';
 import { MoreHorizontal, CalendarDays } from 'lucide-react';
@@ -86,7 +88,7 @@ export default function App() {
   return (
     <ThemeProvider>
       <Suspense fallback={<div className="min-h-screen flex items-center justify-center text-sm text-slate-400" role="status">Carregando aplicação...</div>}>
-        <AppShell />
+        <VisualExperienceProvider><AppShell /></VisualExperienceProvider>
       </Suspense>
     </ThemeProvider>
   );
@@ -859,6 +861,7 @@ function AppShell() {
             <div className="mt-7 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-[11px] font-medium text-slate-500 dark:text-[#8292AA]">
               <span>Calculadoras técnicas</span><span>Normas e manuais</span><span>Projetos e plantas</span>
             </div>
+          {pathname === '/' && <VisualExperienceSettings />}
           </section>
           {pathname === '/' && <HouseLayers />}
           </div>
@@ -888,6 +891,7 @@ function AppShell() {
         aria-label="Navegação e ações rápidas"
         className={`max-w-4xl w-full mx-auto px-4 pt-3 pb-1`}
       >
+        <VisualExperienceSettings />
         <div className="app-navigation-panel w-full border p-2">
           <nav aria-label="Abas principais" className="grid grid-cols-4 gap-1">
             {([

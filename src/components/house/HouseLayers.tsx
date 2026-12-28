@@ -3,7 +3,9 @@
 import {useEffect,useId,useRef,useState,type CSSProperties,type PointerEvent} from 'react';
 import {ArrowUpRight,Box,ChevronLeft,ChevronRight,Droplets,Layers3,Ruler,Zap} from 'lucide-react';
 import {specialtySites} from '../../utils/specialtySites';
-import {houseCutFromPointer,type HouseLayer} from './house-scene';
+import {houseCutFromPointer,type HouseLayer} from './house-cut';
+import {useVisualExperience} from '../../context/VisualExperience';
+import {visualEnabled} from '../../utils/visualExperience';
 import './house-layers.css';
 
 type HouseScene=ReturnType<typeof import('./house-scene').mountHouse>;
@@ -46,28 +48,39 @@ function Draft({layer}:{layer:HouseLayer}){
 }
 
 export function HouseLayers(){
+ const {preference,ready}=useVisualExperience();
+ const available=ready&&visualEnabled(preference,'house3d');
+ const cinematic=visualEnabled(preference,'cinematicIntro');
  const [split,setSplit]=useState(.55),[layer,setLayer]=useState<HouseLayer>('all');
  const [phase,setPhase]=useState<'draft'|'starting'|'model'|'fallback'>('draft');
  const node=useRef<HTMLDivElement>(null), stage=useRef<HTMLDivElement>(null), handle=useRef<HTMLButtonElement>(null);
  const scene=useRef<HouseScene|null>(null);
- const working=useRef(false),alive=useRef(false),drag=useRef<number|null>(null);
- const current=useRef({split,layer});current.current={split,layer};
+ const generation=useRef(0),working=useRef(false),alive=useRef(false),drag=useRef<number|null>(null);
+ const current=useRef({split,layer,available,cinematic});current.current={split,layer,available,cinematic};
  useEffect(()=>{
   alive.current=true;
   return ()=>{alive.current=false;scene.current?.dispose();scene.current=null;};
  },[]);
+ useEffect(()=>{
+  if(available)return;
+  generation.current+=1;working.current=false;
+  scene.current?.dispose();scene.current=null;
+  setPhase('draft');
+ },[available]);
+ useEffect(()=>{if(!cinematic)scene.current?.play(false);},[cinematic]);
  useEffect(()=>{scene.current?.set(split,layer);},[split,layer]);
  async function open(){
-  if(working.current||!node.current)return;
+  if(!current.current.available||working.current||!node.current)return;
+  const ticket=++generation.current;
   setPhase('starting');working.current=true;
   try{
    const [three,mod]=await Promise.all([import('three'),import('./house-scene')]);
-   if(!alive.current||!node.current)return;
+   if(!alive.current||!current.current.available||ticket!==generation.current||!node.current)return;
    scene.current=mod.mountHouse(three,node.current,()=>{scene.current=null;if(alive.current)setPhase('fallback');});
    scene.current.set(current.current.split,current.current.layer);
-   scene.current.play();setPhase('model');handle.current?.focus({preventScroll:true});
-  }catch{if(alive.current)setPhase('fallback');}
-  finally{working.current=false;}
+   scene.current.play(current.current.cinematic);setPhase('model');handle.current?.focus({preventScroll:true});
+  }catch{if(alive.current&&ticket===generation.current)setPhase('fallback');}
+  finally{if(ticket===generation.current)working.current=false;}
  }
  function pointerMove(event:PointerEvent<HTMLButtonElement>){
   if(drag.current!==event.pointerId)return;
@@ -82,7 +95,7 @@ export function HouseLayers(){
    <div><span className="ob-house-kicker"><Ruler size={14}/> OBRA ENGEP / CORTE 01</span>
    <h2 id="ob-house-title">A casa em <em>camadas.</em></h2>
    <p>Deslize o corte e veja o que fica por trás das paredes. Cada sistema leva às ferramentas do seu Obra.</p></div>
-   {phase!=='model'&&phase!=='fallback'&&<button type="button" className="ob-house-open" onClick={()=>void open()} disabled={phase==='starting'}><Box size={18}/>{phase==='starting'?'Abrindo o modelo…':'Explorar em 3D'}</button>}
+   {available&&phase!=='model'&&phase!=='fallback'&&<button type="button" className="ob-house-open" onClick={()=>void open()} disabled={phase==='starting'}><Box size={18}/>{phase==='starting'?'Abrindo o modelo…':'Explorar em 3D'}</button>}
   </header>
   <div ref={stage} className="ob-house-stage" data-model={phase==='model'} style={{'--ob-house-cut':`${split*100}%`} as CSSProperties}>
    <span className="ob-house-stamp"><i/> {phase==='model'?'MODELO 3D · CORTE VIVO':'PRANCHA 01 · PLANTA'}</span>
