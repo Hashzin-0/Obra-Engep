@@ -1,9 +1,9 @@
 import type { FloorPlanProject } from '../types';
 
-export type ProjectSummary = Pick<FloorPlanProject, 'id' | 'name' | 'type' | 'stage' | 'scale' | 'updatedAt'>;
+export type ProjectSummary = Pick<FloorPlanProject, 'id' | 'name' | 'type' | 'stage' | 'scale' | 'updatedAt' | 'remoteRevision'>;
 
-export function summarizeProject({ id, name, type, stage, scale, updatedAt }: FloorPlanProject): ProjectSummary {
-  return { id, name, type, stage, scale, updatedAt };
+export function summarizeProject({ id, name, type, stage, scale, updatedAt, remoteRevision }: FloorPlanProject): ProjectSummary {
+  return { id, name, type, stage, scale, updatedAt, remoteRevision };
 }
 
 export function replaceProject<T extends { id: string }>(rows: T[], item: T) {
@@ -15,7 +15,8 @@ export function replaceProject<T extends { id: string }>(rows: T[], item: T) {
 type Ports = {
   readCloud(): Promise<ProjectSummary[]>;
   readProject(id: string): Promise<FloorPlanProject | null>;
-  saveCloud(project: FloorPlanProject, mode: 'create' | 'update'): Promise<void>;
+  saveCloud(project: FloorPlanProject, mode: 'create' | 'update'): Promise<string | undefined>;
+  readSnapshot(id: string): FloorPlanProject | null;
   deleteCloud(id: string): Promise<void>;
   readLegacy(): FloorPlanProject[];
   readDrafts(): FloorPlanProject[];
@@ -31,6 +32,8 @@ type Ports = {
 /** A single account session. Cloud reads never schedule cloud writes. */
 export function createProjectSync(p: Ports) {
   let active = true;
+  let indexCheckedAt = 0;
+  const firstOpenChecked = new Set<string>();
   let rows: ProjectSummary[] = [];
   const pendingReads = new Map<string, Promise<FloorPlanProject | null>>();
   let tail = Promise.resolve();
@@ -54,6 +57,7 @@ export function createProjectSync(p: Ports) {
       return queue(async () => {
         const cloud = await p.readCloud();
         if (!active) return;
+        indexCheckedAt = Date.now();
         for (const row of cloud) known.add(row.id);
         // Old cache mixed drafts and downloads. Only preserve differing content
         // for explicit local recovery, never under the old cloud ID.
@@ -82,6 +86,13 @@ export function createProjectSync(p: Ports) {
       if (localEdits.has(id)) return Promise.resolve(localEdits.get(id) ?? null);
       const existing = pendingReads.get(id);
       if (existing) return existing;
+      const firstOpen = !firstOpenChecked.has(id);
+      firstOpenChecked.add(id);
+      const summary = rows.find(row => row.id === id);
+      if (firstOpen && Date.now() - indexCheckedAt < 20_000 && summary?.remoteRevision) {
+        const cached = p.readSnapshot(id);
+        if (cached?.id === id && cached.remoteRevision === summary.remoteRevision) return Promise.resolve(cached);
+      }
       const request = p.readProject(id).then(document => {
         if (!active) return null;
         if (localEdits.has(id)) return localEdits.get(id) ?? null;
@@ -108,7 +119,7 @@ export function createProjectSync(p: Ports) {
       let saved = false;
       return queue(async () => {
         if (localEdits.get(project.id) !== project) return;
-        await p.saveCloud(project, known.has(project.id) ? 'update' : 'create');
+        const remoteRevision = await p.saveCloud(project, known.has(project.id) ? 'update' : 'create');
         known.add(project.id);
         saved = true;
         if (!active) return;
@@ -117,7 +128,7 @@ export function createProjectSync(p: Ports) {
           const fingerprint = projectContent(project);
           p.writeDrafts(current.filter(row => row.id !== project.id || projectContent(row) !== fingerprint));
         });
-        attemptStorage(() => p.patchSnapshot(project.id, project));
+        attemptStorage(() => p.patchSnapshot(project.id, { ...project, remoteRevision }));
         p.synced();
       }).then(() => {
         if (saving.get(project.id) === project) saving.delete(project.id);

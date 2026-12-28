@@ -25,8 +25,10 @@ function fixture(cloud: Map<string, FloorPlanProject>, old: FloorPlanProject[] =
       if (mode === 'update' && !cloud.has(row.id)) throw new Error('not found');
       if (mode === 'create' && cloud.has(row.id)) throw new Error('duplicate');
       cloud.set(row.id, row);
+      return row.remoteRevision;
     },
     deleteCloud: async id => { writes.push(`delete:${id}`); cloud.delete(id); },
+    readSnapshot: id => snapshot.find(row => row.id === id) ?? null,
     readLegacy: () => legacy,
     readDrafts: () => drafts,
     writeDrafts: rows => { drafts = rows; },
@@ -131,4 +133,26 @@ test('list loads only summaries; simultaneous opens fetch a single scene by ID',
   assert.deepEqual(f.detailReads, ['two']);
   assert.equal(f.readCount(), 1);
   assert.deepEqual(f.snapshot(), [two]);
+});
+
+
+test('warm open reuses only a scene validated by the fresh cloud index', async () => {
+  const row = { ...plant('one'), remoteRevision: '2026-12-28T18:00:00.002Z' };
+  const cloud = new Map([[row.id, row]]);
+  const f = fixture(cloud);
+  const cold = f.session();
+  await cold.start();
+  await cold.open(row.id);
+  cold.stop();
+  const warm = f.session();
+  await warm.start();
+  assert.deepEqual(await warm.open(row.id), row);
+  assert.deepEqual(f.detailReads, ['one']);
+  warm.stop();
+  const newer = { ...row, name: 'changed', remoteRevision: '2026-12-28T18:00:00.003Z' };
+  cloud.set(row.id, newer);
+  const changed = f.session();
+  await changed.start();
+  assert.deepEqual(await changed.open(row.id), newer);
+  assert.deepEqual(f.detailReads, ['one', 'one']);
 });
